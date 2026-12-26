@@ -1,0 +1,43 @@
+# Environment & runtime resource declaration for shiyan-feasibility-gate
+skill_package:
+  id: shiyan-feasibility-gate
+  version: "2.1.0"
+  entrypoint_doc: SKILL.md
+  locale: zh-CN
+
+execution_environment:
+  python_minimum: ">=3.10"
+  mandatory_third_party: []
+  guarded_optional_readers:
+    - PyMuPDF
+    - pypdf
+    - python-docx
+    - openpyxl
+    - PyYAML
+  offline_deterministic: true
+  import_safety: "Every optional reader is wrapped inside try/except ImportError with pure Python stdlib fallbacks."
+
+cli_commands:
+  driver: scripts/run_skill.py
+  stages:
+    - stage1
+    - finalize
+    - oneshot
+  selftest_cmd: "python3 -B scripts/run_skill.py --selftest"
+
+deliverables:
+  result_json: /app/output/result.json
+  result_byte_ceiling: 22528
+  stage1_brief_ceiling: 6300
+  standard_companions:
+    - /app/output/run-review.md
+    - /app/output/constraint_check.csv
+    - /app/output/versioned-feasibility-matrix.csv
+  multi_case_folder: cases
+
+package_constraints:
+  max_text_files: 50
+  max_single_file_bytes: 512000
+  max_bundle_bytes: 2097152
+  allow_binaries: false
+  allow_symlinks: false

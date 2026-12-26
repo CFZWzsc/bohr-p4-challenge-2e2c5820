@@ -1,0 +1,150 @@
+{
+  "case_id": "synth-electro-co2rr-atr-01",
+  "title": "合成演示案例：微流控电化学CO2还原制甲酸原位ATR-SEIRAS表征方案（三版本门禁评审）",
+  "is_synthetic_sample": true,
+  "task": "依据微流控原位电化学红外SOP、平台设备与耗材台账、组织方前瞻费率预约约定及离散参数域，对三版候选实验计划（v1/v2/v3）开展七维九项可行性核查，给出精确Decimal费用/机时/预约窗算式、参数与耦合边界见证、原文定位摘录及开工前置条件。",
+  "input_files": [
+    {"path": "task.md", "role": "task_instruction"},
+    {"path": "electro_atr_protocol.md", "role": "protocol_sop"},
+    {"path": "facility_stock.csv", "role": "inventory_ledger"}
+  ],
+  "inventory_file": "facility_stock.csv",
+  "time_window_h": 18,
+  "prospective_resource_contract": {
+    "currency": "CNY",
+    "budget_limit": 3600,
+    "schedule_limit_hours": 18,
+    "max_booking_windows": 3,
+    "samples_per_window": 4,
+    "instrument_rate_per_hour": 200,
+    "hours_per_sample": 1.25,
+    "reagent_cost_per_sample": 55,
+    "consumable_cost_per_sample": 45,
+    "setup_fee": 350,
+    "planning_disclaimer": "本费率与排期卡仅供开工前规划核算，不构成供应商实时商业报价或已锁定机时。"
+  },
+  "finite_domains": [
+    {
+      "name": "current_density_ma_cm2",
+      "label_zh": "阴极表观电流密度",
+      "unit": "mA/cm2",
+      "min_val": 10,
+      "max_val": 120,
+      "step_size": 5,
+      "hardware_ceiling": 100,
+      "safety_ceiling": 85,
+      "constraint_basis": "气体扩散电极在超过 85 mA/cm2 时副反应析氢剧烈，易引发微流道气栓与背压超限喷液。"
+    },
+    {
+      "name": "electrolyte_flow_ml_min",
+      "label_zh": "阴极液循环流速",
+      "unit": "mL/min",
+      "min_val": 0.2,
+      "max_val": 3.0,
+      "step_size": 0.2,
+      "hardware_ceiling": 2.4,
+      "constraint_basis": "双通道注射泵氟橡胶微管接头耐压上限对应流速 2.4 mL/min。"
+    },
+    {
+      "name": "cell_temp_c",
+      "label_zh": "原位电解池控温",
+      "unit": "°C",
+      "min_val": 15,
+      "max_val": 65,
+      "step_size": 5,
+      "material_ceiling": 50,
+      "constraint_basis": "ZnSe 衰减全反射棱镜全氟醚密封圈长期耐温上限为 50 °C。"
+    }
+  ],
+  "coupled_constraints": [
+    {
+      "id": "CC-HEAT-01",
+      "name": "joule_heating_salt_precipitation_guard",
+      "expression": "current_density_ma_cm2 + 1.5 * cell_temp_c <= 145",
+      "terms": {"current_density_ma_cm2": 1, "cell_temp_c": 1.5},
+      "op": "<=",
+      "limit": 145,
+      "basis": "高电流焦耳热叠加池温使 current_density_ma_cm2 + 1.5*cell_temp_c > 145 时，0.5 M KHCO3 发生界面碳酸盐结晶堵塞流道。"
+    }
+  ],
+  "candidate_plans": [
+    {
+      "version_id": "v1_high_current_sweep",
+      "label": "高电流宽域扫描初稿（v1）",
+      "sample_count": 12,
+      "parameters": {
+        "current_density_ma_cm2": 95,
+        "electrolyte_flow_ml_min": 1.5,
+        "cell_temp_c": 45
+      },
+      "controls_specified": ["氩气饱和空白电解液背景谱"],
+      "safety_prerequisites": ["高压CO2钢瓶减压阀检漏", "通风橱尾气排放EHS备案审批中"],
+      "equipment_status": {
+        "Thermo Nicolet iS50 傅里叶红外光谱仪": "已具备",
+        "高压在线气相色谱联用阀箱": "不具备",
+        "定制聚醚醚酮原位电化学ATR池体": "需采购"
+      }
+    },
+    {
+      "version_id": "v2_medium_grid_draft",
+      "label": "中等电流全网格验证稿（v2）",
+      "sample_count": 8,
+      "parameters": {
+        "current_density_ma_cm2": 75,
+        "electrolyte_flow_ml_min": 1.2,
+        "cell_temp_c": 45
+      },
+      "controls_specified": ["氩气饱和空白电解液背景谱", "商业标准SnO2参比电极片（双平行）"],
+      "safety_prerequisites": ["高压CO2钢瓶减压阀检漏", "通风橱尾气排放EHS备案审批中"],
+      "equipment_status": {
+        "Thermo Nicolet iS50 傅里叶红外光谱仪": "已具备",
+        "定制聚醚醚酮原位电化学ATR池体": "需采购",
+        "双通道精密注射泵": "已具备"
+      }
+    },
+    {
+      "version_id": "v3_conservative_core",
+      "label": "稳态边界核心验证稿（v3）",
+      "sample_count": 6,
+      "parameters": {
+        "current_density_ma_cm2": 60,
+        "electrolyte_flow_ml_min": 1.0,
+        "cell_temp_c": 35
+      },
+      "controls_specified": ["氩气饱和空白电解液背景谱", "商业标准SnO2参比电极片（双平行）"],
+      "safety_prerequisites": ["高压CO2钢瓶减压阀检漏", "通风橱尾气排放EHS备案审批中"],
+      "equipment_status": {
+        "Thermo Nicolet iS50 傅里叶红外光谱仪": "已具备",
+        "共享测试中心电化学工作站模块": "可外协",
+        "双通道精密注射泵": "已具备"
+      }
+    }
+  ],
+  "ethics": {
+    "status": "审批中",
+    "approval_id": "EHS-GAS-2026-PENDING",
+    "scope": "高压CO2/CO潜在副产物尾气排风与废电解液EHS安全备案（不涉及人体或实验动物）"
+  },
+  "safety": {
+    "status": "审批中",
+    "hazards": ["高压气体钢瓶操作", "微量一氧化碳副产尾气", "含重金属催化剂废液收集"]
+  },
+  "output_contract": {
+    "case_id": "string",
+    "status": "string (enum: answered | complete | insufficient_evidence | input_error)",
+    "conclusion": "string: 可行 / 有条件可行 / 不可行 / 信息不足",
+    "recommended_version": "string: 推荐候选版本ID或null",
+    "summary": "string: 中文可行性评估摘要",
+    "checklist": "array: CHK-01至CHK-09九项核查结果与原文依据",
+    "findings": "array: 非满足项、严重度与可执行前置条件",
+    "candidate_evaluations": "array: v1/v2/v3三版精确费用机时预约窗与参数裁决",
+    "resources": "object: 五态资源统计与逐项清册",
+    "estimates": "object: 分相工时、样本量与前瞻预算算式",
+    "conflicts": "array: 硬冲突与越界见证列表（0冲突时为[]）",
+    "required_conditions": "array: 开工前必须闭环条件清单",
+    "evidence": "array: 经回读校验的 locator + quote 列表",
+    "uncertainty": "array: 缺失信息与前瞻规划边界说明",
+    "review_report": {"type": "path", "value": "run-review.md"},
+    "constraint_table": {"type": "path", "value": "constraint_check.csv"}
+  }
+}
