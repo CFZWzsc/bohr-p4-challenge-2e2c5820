@@ -1,43 +1,52 @@
-# Environment & runtime resource declaration for shiyan-feasibility-gate
-skill_package:
-  id: shiyan-feasibility-gate
-  version: "2.1.0"
-  entrypoint_doc: SKILL.md
-  locale: zh-CN
+skill:
+  name: exp-feasibility-seven-axis-auditor
+  version: 1.0.0
+  entry: SKILL.md
+  license: MIT
 
-execution_environment:
-  python_minimum: ">=3.10"
-  mandatory_third_party: []
-  guarded_optional_readers:
-    - PyMuPDF
+runtime:
+  python: ">=3.10"
+  stdlib_required: true
+  optional_packages:
     - pypdf
-    - python-docx
+    - PyMuPDF
     - openpyxl
+    - python-docx
     - PyYAML
-  offline_deterministic: true
-  import_safety: "Every optional reader is wrapped inside try/except ImportError with pure Python stdlib fallbacks."
+    - pandas
+  optional_fallback: "All third-party parsers are wrapped in try/except ImportError with pure stdlib fallbacks."
+  network: false
 
-cli_commands:
-  driver: scripts/run_skill.py
-  stages:
-    - stage1
-    - finalize
-    - oneshot
-  selftest_cmd: "python3 -B scripts/run_skill.py --selftest"
+io:
+  input_dir: /input
+  case_file: /input/case.json
+  task_file: /input/task.md
+  work_dir: /app/work
+  output_dir: /app/output
+  result_file: /app/output/result.json
+  cli_entrypoint: scripts/run_skill.py
 
-deliverables:
-  result_json: /app/output/result.json
-  result_byte_ceiling: 22528
-  stage1_brief_ceiling: 6300
-  standard_companions:
-    - /app/output/run-review.md
-    - /app/output/constraint_check.csv
-    - /app/output/versioned-feasibility-matrix.csv
-  multi_case_folder: cases
+artifacts:
+  scripts:
+    - scripts/run_skill.py
+    - scripts/feasibility_gate_lab/__init__.py
+    - scripts/feasibility_gate_lab/intake_parser.py
+    - scripts/feasibility_gate_lab/schedule_resource_solver.py
+    - scripts/feasibility_gate_lab/seven_axis_auditor.py
+    - scripts/feasibility_gate_lab/lossless_packager.py
+    - scripts/feasibility_gate_lab/selftest_runner.py
+  references:
+    - references/seven_axis_rubric.md
+    - references/sop_schedule_and_sampl_rules.md
+  examples:
+    - examples/membrane_filtration_feasibility/case.json
+    - examples/membrane_filtration_feasibility/task.md
+    - examples/membrane_filtration_feasibility/tff_ceramic_sop.md
+    - examples/membrane_filtration_feasibility/facility_inventory.csv
 
-package_constraints:
-  max_text_files: 50
-  max_single_file_bytes: 512000
-  max_bundle_bytes: 2097152
-  allow_binaries: false
-  allow_symlinks: false
+limits:
+  max_files: 50
+  max_file_bytes: 512000
+  max_package_bytes: 2097152
+  result_json_target_bytes: 21500
+  stdout_max_bytes: 2048

@@ -1,62 +1,65 @@
 ---
-name: shiyan-feasibility-gate
-description: 面向科研实验方案与三版本候选计划的开工前可行性门禁工作台：结合方案文档、资源库存台账、前瞻费率排期约定与离散有限参数域，执行精确 Decimal 经费/机时/预约窗/样本核算、参数网格与耦合边界校核、七维九项核查及风险降级路径分析，产出中文评估报告、契约齐全且不超 22,528 B 的 result.json 与可复核核查表。
+name: exp-feasibility-seven-axis-auditor
+description: 面向科研开工前多版本实验方案可行性复核的七轴审计技能：首轮一键解析 /input/case.json、task.md 与多格式实验材料，以精确 Decimal 核算四阶段 SOP 墙钟工时、费率卡机时与仪器可用机时、预约窗口、分项经费、有限参数域与耦合互斥约束，并产出无 raw JSON 脏块的中文评估报告与无损压控 <=21.5 KB 的 /app/output/result.json。
 ---
 
-# 实验方案多版本可行性与资源门禁工作台（ShiyanFeasibilityGate）
+# 七轴实验方案可行性审计引擎（Seven-Axis Feasibility Auditor）
 
-## 1. 任务边界与前瞻规划红线
+## 1. 硬性防空转禁令与契约路径（前置锁定）
+- **绝对禁止的探查行为（违反即浪费轮次）**：
+  - 严禁对 `/skills/weekly-skill/` 调用 `list_dir`；
+  - 严禁 `read_file` 或 `grep` 任何 `scripts/*.py`、`scripts/feasibility_gate_lab/*.py` 或 `references/*.md`；
+  - 严禁运行 `python3 -c`、`cat`、`sed`、`grep`、`ls`、`head`、`find` 或在 `/app/work` 编写临时检查脚本。
+- **只读输入与工作区**：读取 `/input/case.json`、`task.md` 及同级/子目录真实文档（MD/TXT/CSV/TSV/JSON/YAML/PDF/DOCX/XLSX）；简报输出至 `/app/work/feasibility_brief.md` 与 `/app/work/source_lines.txt`。
+- **正式交付物**：
+  - `/app/output/result.json`：原样保留 `case_id` 及 100% `output_contract` 顶层与嵌套键，采用紧凑 JSON 无损压控 `<= 21,500 B`（硬上限 `22,528 B`）；
+  - 契约声明的全部 `.md`/`.csv`/`.json` 路径产物（严格保留大小写，默认 `feasibility_report.md` 与 `seven_axis_matrix.csv`）。
+- **诚实状态机**：主方案与候选计划解析完成后，按契约枚举填写正向完成态（`completed` / `answered` / `complete` / `success`），**绝不因辅助 PDF 损坏自贬为 `partial`**；仅在输入缺失（`missing_input`）、空 JSON（`empty_input`）或全部主文档不可读时降级。
 
-- **适用范围**：离线解析 `/input` 下的案例定义（`case.json` / `input.json`，含单案例、目录及 `environment/cases/*` 多案例形态）及实验 SOP、仪器耗材台账、费率预约条款与附件（MD/TXT/CSV/TSV/JSON/PDF/DOCX/XLSX/YAML），交付逐条带原文定位的可执行可行性裁决。
-- **排除范围**：不执行纯扫描图片 OCR，不联网查询商业实时报价，不代写实验后统计代码，不冒充伦理或安全委员会签发正式批文。
-- **前瞻认识论红线**：本审查仅限开工前条件论证。**严禁**宣称已完成实际湿实验或上机实测、已测得未来实验响应、已锁定供应商实时商业报价或已取得 EHS/IRB/IACUC 正式批准；凡待签批、待外协或待采购事项必须列入 `required_conditions` 与 `confirmation_items`。
-- **零违规诚实表达**：当某候选版本或全局核查真实存在 `0` 项硬阻断、`0` 项冲突或 `0` 项未满足项时，对应列表（如 `hard_blockers`、`conflicts`、`findings`）必须输出诚实空数组 `[]`，严禁填充凑数占位条目。
+## 2. 极简三轮抗空转执行流（首轮即产出完整报告与 JSON）
+全流程仅允许在第 1 轮与第 3 轮各调用一次固定 CLI（stdout 恒 `<= 2,048 B`）：
 
-## 2. 七维九项门禁与三版本择优准则
+### 第 1 轮：一键求解并生成完整中文报告、核查表与 `result.json`（`oneshot`）
+```bash
+python3 -B /skills/weekly-skill/scripts/run_skill.py oneshot --input /input --work /app/work --output /app/output
+```
+离线加载全部真实材料（可选第三方解析库均以 `try/except ImportError` 包裹并配纯标准库回退），精准核算各版 `Decimal` 机时（四阶段 SOP 墙钟或 `sample_count × hours_per_sample` 及仪器 `available_hours` 上限）、预约窗 `ceil(samples/per_window)`、分项/费率卡经费、有限参数域（真实定位如 `case.json#/finite_domains/0`，支持 `min/max`、`min_val/max_val`、步长网格与安全上限）及耦合互斥约束，**首轮即写齐完整无 raw JSON 脏块的中文报告、全部契约 `.csv`/`.json` 路径文件、合法 `/app/output/result.json` 与 `/app/work/feasibility_brief.md`**。
 
-详细算式与判定细则见 `references/domain_arithmetic_spec.md`、`references/seven_pillar_verdict_rules.md` 与 `assets/gate_catalog.json`（常规运行直接读取阶段一简报即可，无需额外翻阅）：
-1. **九项核查与最不利归并**：围绕假设与变量（`CHK-01`）、阴阳性对照与重复（`CHK-02`）、设备能力与机时（`CHK-03`）、试剂耗材库存（`CHK-04`）、样本需求与可得量（`CHK-05`）、分相工时与费用预约窗（`CHK-06`）、伦理与安全触发项（`CHK-07`）、离散参数域与耦合边界（`CHK-08`）、风险与降级转人工节点（`CHK-09`），按 `conflict > missing > partial > uncertain > satisfied` 判定；**原文未写或台账缺行严禁默认判为 `satisfied`**。
-2. **资源五态隔离**：严格区分 `已具备 / 可外协 / 需采购 / 不具备 / 未知`；样本缺口 `> 50%`、核心设备 `不具备` 或伦理安全被拒直接升格为 `blocker`。
-3. **有限参数域与精确算术**：全部数值采用 `Decimal` 核算，逐版检验单位换算、离散枚举、上下限区间、以 `min_val` 为基准的步长网格、硬件/材料/安全上限及多参数线性耦合或互斥规则，并复算机时、预约窗口 `ceil(样本数/单窗容量)` 与分项费用。
-4. **三版本裁决与排序**：任一硬越界或超限版本必判 `infeasible`（`不可行`）；零硬阻断但含待采购/外协/审批项的版本判 `conditionally_feasible`（`有条件可行`）；全项就绪判 `feasible`（`可行`）。仅在非 `infeasible` 候选中按“零硬阻断 → 少采购依赖 → 对照完备 → 低成本高余量”择优推荐，并为受阻版本给出可执行参数回退或资源替代路径。
+### 第 2 轮：只读核心两文并按需微调
+在同一轮仅调用 `read_file` 并行读取 `/input/case.json` 与 `/app/work/feasibility_brief.md`（切勿翻阅脚本或运行任何 shell 探查命令）：
+- 核对简报中的三版本裁决、耦合算式、硬阻断见证、精确原文定位及交付文件名；
+- **仅当存在案例特有的专业权衡、补充判读细节或特殊契约字段时**，直接通过 `write_file` 润色报告或 `/app/output/result.json`（若首轮产物已完整覆盖全部契约与专业细节，无需重复重写）。
 
-| 核查码 | 约束支柱 | 判定 `satisfied` 条件 | 非满足映射与风险定级 |
+### 第 3 轮：非破坏性终审收口并立即停止（`audit --autofix`）
+```bash
+python3 -B /skills/weekly-skill/scripts/run_skill.py audit --input /input --work /app/work --output /app/output --autofix
+```
+自动校验 `case_id`、`output_contract` 覆盖率、引文回读、叙事报告与 JSON 阻断同步、前瞻诚实边界及无损压包（**严格禁止删除或截断任何 `quote`、`locator`、`evidence`、`required_condition`、`basis`、`verdict` 或 `hard_blockers`**）。回显 `"ok": true` 后**立即停止一切工具调用**，直接输出简明中文审查总结。
+
+## 3. 七类约束审计矩阵与专业标准
+| 轴码 | 约束类别 | 核心核验红线与专业标准 | 判定原则（未提及一律记 `not_reported`） |
 |---|---|---|---|
-| `CHK-01` | 假设与变量 | 可证伪假设与自/因变量、量化终点齐备 | 缺一→`partial`；全缺→`missing`（`major`） |
-| `CHK-02` | 对照与重复 | 阴性/空白与阳性/参比双对照及重复明确 | 单一对照→`partial`；无对照→`missing`（`major`） |
-| `CHK-03` | 设备与机时 | 台账命中、`已具备`且占用机时 `<=` 可用容量 | 外协/采购→`partial`；不具备/超机时→`conflict` |
-| `CHK-04` | 耗材与库存 | 关键试剂、池体与耗材在库充足 | 需采购→`partial`；不具备→`conflict`；缺台账→`uncertain` |
-| `CHK-05` | 样本容量 | 明示样本数×组数×重复数且 `<=` 在库量 | 库存不足→`conflict`（缺口 `>50%` 升 `blocker`） |
-| `CHK-06` | 排期与经费 | 分相工时、预约窗与总费用均在限额内 | 超限或分项加总矛盾→`conflict`；缺上限→`uncertain` |
-| `CHK-07` | 伦理与安全 | 无管制触发项，或已获正式批文与编号 | 审批中→`partial`；未声明→`uncertain`；被拒→`blocker` |
-| `CHK-08` | 离散参数域 | 符合区间、`min_val` 步长网格、安全上限与耦合式 | 越界/偏离网格→`conflict`；量纲不兼容→`unit_inconsistent` |
-| `CHK-09` | 风险与降级 | 风险点配套量化回退参数、替代资源与转人工节点 | 仅列风险→`partial`；全缺→`missing`（`major`） |
+| `AX-01` | 假设与变量 | 可证伪假设、自/因变量与量化主要终点成对绑定（跳过纯标题行定位正文） | 缺一→`conditionally_satisfied`；未写→`not_reported` |
+| `AX-02` | 对照与质控 | 临床/动物/功效试验按 **CONSORT 2025 / ARRIVE 2.0** 核验随机、盲法与功效四元组，并用 **SAMPL** 禁裸 `NS` 与 `p<0.05`（仅放行 `p<0.001`）；理化工程台架方案按空白/阴性与阳性/参比对照、平行重复、校准漂移与量化验收指标核验 | SAMPL 违规→`violated`；缺对照或质控→`conditionally_satisfied`；未写→`not_reported` |
+| `AX-03` | 设备与材料 | 融合 `equipment_status` 与台账分四态：`available` / `outsourceable` / `procurement_required` / `unavailable`；核对样本库存与需求 | `unavailable`/`待校准`/样本缺口→`blocker`；采购/外协/未载→前置条件 |
+| `AX-04` | 时间与成本 | 四阶段 SOP 墙钟（`setup + active + teardown + qc_turnaround`）与费率卡机时均须 `<=` 单班上限与单机 `available_hours`；精确 `Decimal` 经费与预约窗校核 | 超机时、超单班上限、超预算、超窗或加总矛盾→`blocker` |
+| `AX-05` | 参数范围 | 有限参数域（`min/max`、`min_val/max_val`、锚点步长网格、硬件/材料/安全上限、量纲换算）、耦合不等式（`coupled_constraints`）与 SOP 文本上限回退 | 越界、偏离网格、量纲不兼容或触发耦合互斥→`blocker` |
+| `AX-06` | 风险与异常 | 故障、污染、漂移与样本不足配套 SOP 原文量化降级阈值、替代资源与转人工停机节点 | 只有风险缺降级阈值→`conditionally_satisfied`；未写→`not_reported` |
+| `AX-07` | 伦理与安全 | 分句级否定过滤（跳过“不涉及人体/动物、无需 IRB/IACUC”子句），精准识别真实 IRB/IACUC/EHS 安全触发项并列明审批层级、材料、周期与状态 | 被拒→`blocker`；审批中/未申报→写入 `confirmation_items` 与 `uncertainty` |
 
-## 3. 三阶段五轮标准执行流（严禁探查脚本与空壳占盘）
+- **三版本择优次序**：任一硬阻断版本必判 `infeasible`；仅在无硬阻断候选中按“零硬阻断 → 少采购依赖（优先 `available`/`outsourceable`）→ 少前置条件 → 低成本高余量”推荐最优方案。
 
-运行约束：64 次请求 / 900 秒 / 单轮 16,384 tokens；`/input` 只读，中间底稿写 `/app/work`，正式交付写 `/app/output`。
-**严格工具禁令**：严禁执行 `ls`、`head`、`cat`、`find`、`grep`、`wc`、`python3 -c` 或 `list_dir`，**严禁在 `/app/work` 编写或运行任何临时 `.py` 辅助/检查脚本**，严禁读取 `scripts/*.py` 或 `scripts/shiyan_gate/*.py` 源码。**全程 `run_python_or_shell` 仅允许在第 1 轮与第 5 轮各执行一次下列固定命令**！
+## 4. 前瞻认识论红线、压力压包与离线自检
+| 场景或红线 | 确定性处置规则（CLI 恒退出 0） |
+|---|---|
+| 前瞻认识论与不确定性 | 仅作开工前条件论证，严禁宣称已完成实际湿实验、测得未来数据或锁定实时报价；`uncertainty` 必含前瞻费率边界、待批 EHS 与采购/外协周期 |
+| 缺失 / 空输入 / 损坏附件 | 缺失→`missing_input`，空 `{}`→`empty_input`；损坏辅助 PDF 记入 `uncertainty` 而不降级已完成主方案状态 |
+| 大台账压力输入（35+ 项） | 完整台账自动外置 `resource_inventory_full.csv`，同态前置条件按态分组、非契约顶层键外置 `audit_overflow.json`，稳控 `<= 21,500 B` |
+| 离线入口与合成样例 | 支持 `--input <dir> --output <dir>`、`--case <case.json> --output <result.json>` 与 `--selftest`（8 项对抗自检）；`examples/membrane_filtration_feasibility/` 仅为独立合成演示 |
 
-### 阶段一（第 1 轮）：确定性离散域核查与精确资源算术（不预写空 `result.json`）
-```bash
-python3 -B /skills/weekly-skill/scripts/run_skill.py stage1 --input /input --work /app/work --output /app/output
-```
-离线提取 `/input` 全部真实材料，完成三版本 `Decimal` 费用/机时/预约窗/库存核验、离散参数域与耦合不等式求解及九项初筛，仅在 `/app/work/` 生成两份无截断底稿：`feasibility_brief.md`（`<= 6.2 KB`，含原样 `output_contract`、三版本完整费用算式与阻断见证、九项初筛及原文锚点）与带行号摘录 `numbered_sources.txt`（第 1 轮绝不预写空壳 `/app/output/result.json`）。
+## 5. 交付前快速核对要点
+1. `result.json` 含精确 `case_id`、正向完成 `status`、100% `output_contract` 顶层与嵌套键且总字节 `<= 21,500 B`；
+2. 全部 `type: "path"` 交付文件（保留原始大小写）均已落盘，中文报告内无 raw JSON 脏块且呈现各版耦合算式与 SOP 降级阈值；
+3. 引文 `quote` 与 `locator` 100% 指向真实正文行与 JSON 真实容器路径（如 `case.json#/finite_domains/0`），零 `# 标题` 引文；
+4. 否定子句不误报 IRB/IACUC，`uncertainty` 非空且叙事报告与 `result.json` 阻断项完全同步。
 
-### 阶段二（第 2–4 轮）：单次并读底稿与工程权衡精炼成文
-1. **第 2 轮（仅并行 `read_file` 两份底稿）**：同一轮并行读取 `/app/work/feasibility_brief.md` 与 `/app/work/numbered_sources.txt`；读完立即进入第 3 轮写作，**严禁再调用 `read_file` 或编写临时脚本**。
-2. **第 3 轮（单独 `write_file` 写评估报告）**：直接调用一次 `write_file` 写出结构化中文报告 `/app/output/run-review.md`（若 `output_contract` 指定其他 `.md` 报告路径则写入该路径；勿与 JSON 同轮双写以免截断），完整呈现综合裁决、三版本工程权衡与参数降级方案、九项核查表、五态资源清册与前置签批清单。
-3. **第 4 轮（单独 `write_file` 写 `result.json`）**：直接调用一次 `write_file` 写出 `/app/output/result.json`（目标 `10–17 KB`，硬上限 `22,528 B`）：
-   - 原样保留 `case_id`，`status` 对齐契约枚举（常规完成填 `"answered"` 或契约指定正向值），100% 覆盖 `output_contract` 全部顶层与嵌套键（`type: "path"` 字段填对应相对文件名字符串如 `"run-review.md"`、`"constraint_check.csv"`）；
-   - 逐版列出精确费用/机时/预约窗算式、参数校验、硬阻断见证与整改动作；每条非满足核查项附可执行 `required_condition` 及逐字源于 `numbered_sources.txt` 的 `locator + quote`（如 `electro_atr_protocol.md#L7`、`facility_stock.csv#row=4`、`case.json#/finite_domains/0`）；0 违规数组保持诚实 `[]`。
-
-### 阶段三（第 5 轮）：非阻塞 `--autofix` 定稿与契约核链（恒 `exit 0`）
-```bash
-python3 -B /skills/weekly-skill/scripts/run_skill.py finalize --input /input --work /app/work --output /app/output --autofix
-```
-非破坏性校验并自动对齐 `status` 枚举、提升嵌套契约键、自动生成并同步 `constraint_check.csv` 等全部 `type: "path"` 交付文件、回读校验 `quote`（`>= 0.88` 标点空白微差自动贴齐原文）、复算 `Decimal` 分项加总、拦截非前瞻越界措辞，并在超限时无损压紧至 `<= 22,528 B`。见到 `"ok": true` 后**立即停止调用任何工具**，直接输出简明中文审查结论；若 `"ok": false`，仅按 `fail_reasons` 修补一次并复跑阶段三。
-
-## 4. 异常降级与离线自检
-
-- **三态安全兜底（恒 `exit 0`）**：输入路径缺失或 JSON 损坏 → `input_error`；空对象 `{}` 或无可读方案材料 → `insufficient_evidence`（综合结论标 `信息不足`，保留全部 `output_contract` 键且绝不臆造实验参数）；不可读二进制附件记入 `uncertainty`。
-- **离线自检**：所有可选解析库均带 `try ... except ImportError` 标准库降级保护；运行 `python3 -B scripts/run_skill.py --selftest` 可基于 `samples/electro-flow-case/` 合成示例完成十项对抗自检。
