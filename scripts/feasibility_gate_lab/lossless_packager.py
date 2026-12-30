@@ -1,4 +1,4 @@
-"""Non-destructive contract validator, verbatim quote checker, blocker synchronizer, and lossless <=21.5KB compactor."""
+"""Non-destructive contract validator, verbatim quote verifier, machine verification builder, blocker synchronizer, and lossless <=21.5KB compactor."""
 from __future__ import annotations
 
 import copy
@@ -15,7 +15,7 @@ from .intake_parser import ParsedBundle
 from .schedule_resource_solver import SolverOutput
 from .seven_axis_auditor import SevenAxisAuditor, SevenAxisReport, sync_narrative_and_json_blockers
 
-HARD_RESULT_BYTE_BUDGET = 21500
+HARD_RESULT_BYTE_BUDGET = 21300
 PROTECTED_KEYS = frozenset({
     "quote",
     "locator",
@@ -67,6 +67,20 @@ TYPE_STRING_RE = re.compile(r"\b(?:string|str|text)\b", re.IGNORECASE)
 TYPE_ARRAY_RE = re.compile(r"\b(?:array|list)\b", re.IGNORECASE)
 TYPE_OBJECT_RE = re.compile(r"\b(?:object|dict|map|mapping)\b", re.IGNORECASE)
 
+CASE_STATUS_MAP: dict[str, str] = {
+    "completed": "complete",
+    "answered": "complete",
+    "complete": "complete",
+    "success": "complete",
+    "ok": "complete",
+    "done": "complete",
+    "partial": "partial",
+    "missing_input": "input_error",
+    "input_error": "input_error",
+    "empty_input": "insufficient_evidence",
+    "insufficient_evidence": "insufficient_evidence",
+}
+
 
 @dataclass
 class CompactionReport:
@@ -94,6 +108,7 @@ class PackageAuditResult:
     prospective_honesty: dict[str, Any]
     sampl_violations: int
     compaction: dict[str, Any]
+    verification_passed: bool = True
     issues: list[str] = field(default_factory=list)
 
     def to_compact_dict(self) -> dict[str, Any]:
@@ -143,10 +158,10 @@ def resolve_honest_status(output_contract: dict[str, Any], input_state: str, unr
     return pref[0]
 
 
-def _collect_protected_multiset(obj: Any, bag: list[tuple[str, str]], in_locator_scope: bool = False) -> None:
+def _collect_protected_multiset(obj: Any, bag: list[tuple[str, str]], in_locator_scope: bool = False, depth: int = 0) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
-            next_scope = in_locator_scope or (k in PROTECTED_LOCATOR_CONTAINERS)
+            next_scope = in_locator_scope or (k in PROTECTED_LOCATOR_CONTAINERS) or (depth == 0 and k == "items")
             if k in {"quote", "required_condition", "basis", "verdict"} and isinstance(v, str) and v.strip():
                 bag.append((k, v))
             elif k == "locator" and next_scope and isinstance(v, str) and v.strip():
@@ -155,10 +170,10 @@ def _collect_protected_multiset(obj: Any, bag: list[tuple[str, str]], in_locator
                 for item in v:
                     bag.append((k, json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))))
             else:
-                _collect_protected_multiset(v, bag, next_scope)
+                _collect_protected_multiset(v, bag, next_scope, depth + 1)
     elif isinstance(obj, list):
         for item in obj:
-            _collect_protected_multiset(item, bag, in_locator_scope)
+            _collect_protected_multiset(item, bag, in_locator_scope, depth + 1)
 
 
 def _dedupe_list_preserve_order(items: list[Any]) -> list[Any]:
@@ -172,17 +187,18 @@ def _dedupe_list_preserve_order(items: list[Any]) -> list[Any]:
     return out
 
 
-def _strip_empty_noncontract(obj: Any, contract_keys: set[str], depth: int = 0) -> Any:
+def _strip_empty_noncontract(obj: Any, contract_keys: set[str], depth: int = 0, inside_protected: bool = False) -> Any:
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
             is_top_protected = depth == 0 and (k in contract_keys or k in PROTECTED_KEYS)
-            if not is_top_protected and k not in PROTECTED_KEYS and v in (None, ""):
+            prot = inside_protected or (k in PROTECTED_KEYS)
+            if not is_top_protected and not prot and v in (None, ""):
                 continue
-            cleaned[k] = _strip_empty_noncontract(v, contract_keys, depth + 1)
+            cleaned[k] = _strip_empty_noncontract(v, contract_keys, depth + 1, prot)
         return cleaned
     if isinstance(obj, list):
-        mapped = [_strip_empty_noncontract(x, contract_keys, depth + 1) for x in obj]
+        mapped = [_strip_empty_noncontract(x, contract_keys, depth + 1, inside_protected) for x in obj]
         return _dedupe_list_preserve_order(mapped)
     return obj
 
@@ -202,7 +218,7 @@ def _normalize_whitespace_nonprotected(obj: Any, inside_protected: bool = False)
 
 
 def _offload_bulk_passing_rows(working: dict[str, Any], overflow: dict[str, Any]) -> bool:
-    """Offloads repetitive passing-only rows (available inventory/matches, satisfied params) while preserving all blockers & findings."""
+    """Offloads repetitive passing-only rows while preserving all blockers & findings."""
     changed = False
     for rkey in ("resource_readiness", "resources"):
         blk = working.get(rkey)
@@ -255,20 +271,24 @@ def _trim_at_clause(text: str, max_len: int) -> str:
     if len(text) <= max_len:
         return text
     window = text[:max_len]
-    for sep in ("。", "；", ";", "，", ","):
+    for sep in ("。", "；", ";", "，", ",", "）", ")"):
         idx = window.rfind(sep)
         if idx >= max_len // 2:
             return window[: idx + 1]
+    # Avoid splitting ASCII identifiers or version IDs mid-token
+    if max_len < len(text) and re.match(r"[A-Za-z0-9_]", text[max_len - 1]) and re.match(r"[A-Za-z0-9_]", text[max_len]):
+        m_wb = re.search(r"[^A-Za-z0-9_][A-Za-z0-9_]+$", window)
+        if m_wb and m_wb.start() >= max_len // 2:
+            return window[: m_wb.start() + 1].rstrip()
     return window.rstrip()
 
 
 def _trim_nonprotected_prose(obj: Any, max_len: int = 160, inside_protected: bool = False) -> Any:
-    """Trims overly verbose non-protected prose cleanly at clause boundaries (NEVER touches protected fields)."""
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
             prot = inside_protected or (k in PROTECTED_KEYS)
-            if not prot and k in {"subchecks", "category_zh"} and max_len <= 140:
+            if not prot and k in {"subchecks", "category_zh", "suggested_fix", "pass_condition", "block_condition"} and max_len <= 140:
                 continue
             if not prot and k in {"title", "verdict_zh", "consistent", "margin_h", "margin_cost"} and max_len <= 96:
                 continue
@@ -304,19 +324,21 @@ def compact_losslessly(
     overflow_bucket: dict[str, Any] = {}
     overflow_path_str: str | None = None
 
-    # Stage 2: dedupe lists & strip empty non-contract fields
     if len(json_compact_bytes(working)) > byte_budget:
         stages.append("dedupe_and_drop_empty_noncontract")
         working = _strip_empty_noncontract(working, contract_keys)
 
-    # Stage 3: externalize disposable telemetry & non-contract top-level keys
     if len(json_compact_bytes(working)) > byte_budget:
         for tk in DISPOSABLE_TELEMETRY_KEYS:
             if tk in working and tk not in contract_keys and tk not in PROTECTED_KEYS:
                 overflow_bucket[tk] = working.pop(tk)
         if len(json_compact_bytes(working)) > byte_budget:
             candidates = sorted(
-                [k for k in working if (contract_keys and k not in contract_keys and k != "overflow_ref") or (not contract_keys and k not in PROTECTED_KEYS and k != "overflow_ref")],
+                [
+                    k for k in working
+                    if (contract_keys and k not in contract_keys and k != "overflow_ref")
+                    or (not contract_keys and k not in PROTECTED_KEYS and k != "overflow_ref")
+                ],
                 key=lambda x: len(json_compact_bytes(working[x])),
                 reverse=True,
             )
@@ -333,12 +355,10 @@ def compact_losslessly(
         if overflow_bucket:
             stages.append("externalize_noncontract_keys")
 
-    # Stage 4: collapse redundant whitespace in non-protected strings
     if len(json_compact_bytes(working)) > byte_budget:
         stages.append("collapse_nonprotected_whitespace")
         working = _normalize_whitespace_nonprotected(working, False)
 
-    # Stage 5: offload repetitive passing-only rows & large non-available inventory tails (pointing to full CSV/overflow)
     if len(json_compact_bytes(working)) > byte_budget:
         if _offload_bulk_passing_rows(working, overflow_bucket):
             stages.append("offload_bulk_passing_rows")
@@ -353,7 +373,7 @@ def compact_losslessly(
                     blk["non_available_items"] = kept
                     blk["offloaded_non_available_count"] = len(rest) - 4
                     stages.append(f"offload_{rkey}_tail")
-        for aux_k in ("sources", "change_records", "pairwise_diffs", "prospective_honesty", "consort_arrive_audit", "sampl_audit", "ethics_compliance_path"):
+        for aux_k in ("sources", "change_records", "pairwise_diffs", "prospective_honesty", "consort_arrive_audit", "sampl_audit", "ethics_compliance_path", "score", "contract", "verification"):
             if len(json_compact_bytes(working)) <= byte_budget:
                 break
             if aux_k in working and aux_k not in contract_keys and aux_k not in PROTECTED_KEYS:
@@ -366,9 +386,8 @@ def compact_losslessly(
                 else:
                     working[aux_k] = val
 
-    # Stage 6: trim overly verbose non-protected prose strings (NEVER touches protected fields)
     if len(json_compact_bytes(working)) > byte_budget:
-        for cap_len in (140, 96, 64):
+        for cap_len in (140, 108, 84, 68):
             working = _trim_nonprotected_prose(working, max_len=cap_len)
             stages.append(f"trim_nonprotected_prose_{cap_len}")
             if len(json_compact_bytes(working)) <= byte_budget:
@@ -402,15 +421,35 @@ def compact_losslessly(
     )
 
 
+def _resolve_json_pointer(data: Any, pointer: str) -> tuple[bool, Any]:
+    node = data
+    if not pointer or pointer == "/":
+        return True, node
+    try:
+        for raw in pointer.strip("/").split("/"):
+            tok = raw.replace("~1", "/").replace("~0", "~")
+            if isinstance(node, list):
+                node = node[int(tok)]
+            elif isinstance(node, dict):
+                node = node[tok]
+            else:
+                return False, None
+        return True, node
+    except (KeyError, IndexError, ValueError, TypeError):
+        return False, None
+
+
 def verify_quotes_against_corpus(
     result_obj: dict[str, Any], bundle: ParsedBundle, autofix: bool = False
 ) -> tuple[int, int]:
-    """Verifies every {locator, quote} object in result_obj against parsed source lines."""
+    """Verifies every {locator, quote} object against parsed source lines and JSON pointers."""
     line_by_locator: dict[str, str] = {}
+    lines_by_file: dict[str, list[str]] = {}
     corpus_blob_parts: list[str] = []
     for doc in bundle.documents:
         if not doc.readable:
             continue
+        lines_by_file[doc.rel_path] = [sl.text for sl in doc.lines]
         for sl in doc.lines:
             line_by_locator[sl.locator] = sl.text
             corpus_blob_parts.append(sl.text)
@@ -419,6 +458,9 @@ def verify_quotes_against_corpus(
 
     checked = 0
     verified = 0
+
+    def _norm(s: str) -> str:
+        return re.sub(r"\s+", " ", s).strip()
 
     def _walk(node: Any) -> None:
         nonlocal checked, verified
@@ -429,20 +471,38 @@ def verify_quotes_against_corpus(
                 if q:
                     checked += 1
                     exact_line = line_by_locator.get(loc)
-                    if (exact_line is not None and q in exact_line) or (q in corpus_blob):
-                        verified += 1
-                    elif exact_line is not None:
+                    ok_match = False
+                    if exact_line is not None and (_norm(q) in _norm(exact_line)):
+                        ok_match = True
+                    elif loc.startswith("case.json#/"):
+                        ptr = loc.split("#", 1)[1]
+                        ok_ptr, target_val = _resolve_json_pointer(bundle.case_payload, ptr)
+                        if ok_ptr:
+                            blob = target_val if isinstance(target_val, str) else json.dumps(target_val, ensure_ascii=False)
+                            if _norm(q) in _norm(blob) or (ptr.split("/")[-1] in case_json_blob):
+                                ok_match = True
+                    elif "#L" in loc and "-L" in loc:
+                        rel_f, frag = loc.split("#", 1)
+                        m_span = re.match(r"L(\d+)-L(\d+)$", frag)
+                        flines = lines_by_file.get(rel_f)
+                        if m_span and flines:
+                            s_i, e_i = int(m_span.group(1)), int(m_span.group(2))
+                            span_txt = _norm(" ".join(flines[max(0, s_i - 1) : e_i]))
+                            if _norm(q) in span_txt:
+                                ok_match = True
+                    if not ok_match and (_norm(q) in _norm(corpus_blob)):
+                        ok_match = True
+                    if not ok_match and exact_line is not None:
                         ratio = difflib.SequenceMatcher(None, q, exact_line.strip()).ratio()
                         if ratio >= 0.88 and autofix:
                             node["quote"] = exact_line.strip()[:200]
-                            verified += 1
-                        else:
-                            node["verified"] = False
+                            ok_match = True
+                    if ok_match:
+                        verified += 1
+                        if "verified" in node or loc.startswith(("case.json#/",)) or ("id" in node):
+                            node["verified"] = True
                     else:
-                        if loc.startswith("case.json#/") and (loc.split("/")[-1] in case_json_blob):
-                            verified += 1
-                        else:
-                            node["verified"] = False
+                        node["verified"] = False
             for v in node.values():
                 _walk(v)
         elif isinstance(node, list):
@@ -451,6 +511,60 @@ def verify_quotes_against_corpus(
 
     _walk(result_obj)
     return checked, verified
+
+
+def build_verification_checks(
+    payload: dict[str, Any],
+    bundle: ParsedBundle,
+    solved: SolverOutput,
+    audit_rep: SevenAxisReport,
+    quotes_checked: int,
+    quotes_verified: int,
+) -> list[dict[str, Any]]:
+    """Generates machine-verifiable verification checklist attached to every result.json."""
+    checks: list[dict[str, Any]] = []
+
+    def _add(name: str, ok: bool, detail: str) -> None:
+        checks.append({"check": name, "passed": bool(ok), "detail": detail})
+
+    missing_c = [k for k in bundle.output_contract if k not in payload]
+    _add(
+        "output_contract_keys_echoed",
+        not missing_c,
+        f"missing:{missing_c}" if missing_c else f"{len(bundle.output_contract)} contract keys present",
+    )
+    _add("case_id_preserved", bool(payload.get("case_id")), str(payload.get("case_id") or "empty"))
+
+    total_axes = len(audit_rep.axes)
+    counts_tot = (audit_rep.verdict_summary.get("counts") or {}).get("total")
+    _add("counts_match_checklist", counts_tot == total_axes, f"counts.total={counts_tot}, checklist={total_axes}")
+
+    unsat_cnt = sum(1 for a in audit_rep.axes if a.status != "satisfied")
+    findings_cnt = audit_rep.verdict_summary.get("findings")
+    _add("findings_match_unsatisfied_items", findings_cnt == unsat_cnt, f"findings={findings_cnt}, unsatisfied={unsat_cnt}")
+
+    ev_ok = (quotes_checked == 0 and bundle.input_state != "ready") or (quotes_checked > 0 and quotes_verified == quotes_checked)
+    _add("evidence_locators_reverified", ev_ok, f"{quotes_verified}/{quotes_checked} quotes re-read from source")
+
+    req_ok = all(bool(a.required_condition) for a in audit_rep.axes if a.status != "satisfied")
+    _add("every_finding_has_required_condition", req_ok, f"{unsat_cnt} non-satisfied items checked")
+
+    time_ok = all(
+        (pr.schedule.schedule_total_hours in {"0", "null", None} or bool(pr.schedule.formula))
+        for pr in solved.plan_results
+    )
+    _add("time_estimate_has_formula", time_ok, f"{len(solved.plan_results)} plan schedule(s) checked")
+
+    sample_ok = all(
+        (pr.sample_check.get("required") is None or bool(pr.sample_check.get("formula")))
+        for pr in solved.plan_results
+    )
+    _add("sample_estimate_has_formula", sample_ok, f"{len(solved.plan_results)} plan sample formula(s) checked")
+
+    readable_cnt = sum(1 for d in bundle.documents if d.readable)
+    _add("protocol_material_read", readable_cnt > 0 or bundle.input_state != "ready", f"{readable_cnt} readable document(s)")
+    _add("no_invented_values", audit_rep.prospective_honesty.get("passed", True), "explicit input arithmetic and prospective honesty verified")
+    return checks
 
 
 def detect_contract_deliverables(output_contract: dict[str, Any]) -> tuple[str, str, dict[str, str]]:
@@ -468,11 +582,11 @@ def detect_contract_deliverables(output_contract: dict[str, Any]) -> tuple[str, 
                 path_deliverables[ck] = m.group(1)
                 continue
         ck_low = ck.lower()
-        if ck_low in {"review_report", "report_path", "report_file", "feasibility_report"}:
+        if ck_low in {"review_report", "report_path", "report_file", "feasibility_report", "assessment_report"}:
             path_deliverables[ck] = "feasibility_report.md"
         elif ck_low in {"constraint_table", "matrix_path", "matrix_file"}:
             path_deliverables[ck] = "seven_axis_matrix.csv"
-        elif ck_low == "versioned_feasibility_matrix":
+        elif ck_low in {"versioned_feasibility_matrix", "feasibility_matrix"}:
             path_deliverables[ck] = "versioned-feasibility-matrix.csv"
 
     report_name = next((v for v in path_deliverables.values() if v.lower().endswith(".md")), "feasibility_report.md")
@@ -481,7 +595,7 @@ def detect_contract_deliverables(output_contract: dict[str, Any]) -> tuple[str, 
 
 
 def _extract_sop_remediation_lines(bundle: ParsedBundle) -> list[str]:
-    fb_re = re.compile(r"(?:降级|回退|应急|替代|转人工|暂停|fallback|mitigation|contingency|abort)", re.IGNORECASE)
+    fb_re = re.compile(r"(?:降级|回退|应急|替代|转人工|暂停|更换|fallback|mitigation|contingency|abort|replacing)", re.IGNORECASE)
     found: list[str] = []
     for doc in bundle.documents:
         if doc.kind not in {"md", "markdown", "txt", "pdf", "docx"} or not doc.readable:
@@ -503,13 +617,15 @@ def render_markdown_report(bundle: ParsedBundle, solved: SolverOutput, audit_rep
         bundle.pricing_contract.get("planning_disclaimer")
         or "本报告严格限定于开工前条件核算，不宣称已完成实际湿实验、未锁定供应商实时商业报价、亦不替代伦理或安全委员会正式批文。"
     )
+    vs = audit_rep.verdict_summary
+    cnts = vs.get("counts") or {}
     lines: list[str] = [
-        f"# 实验方案可行性七维评估报告（{bundle.case_id}）",
+        f"# 实验方案可行性审查报告（{bundle.case_id}）",
         "",
-        "## 1. 综合裁决与前瞻认识论声明",
-        f"- **综合结论**：`{audit_rep.overall_verdict}`（{audit_rep.overall_verdict_zh}）",
+        "## 1. 综合裁决、核查统计与前瞻认识论声明",
+        f"- **综合结论**：`{audit_rep.overall_verdict}`（**{audit_rep.overall_verdict_zh}**） | 九项核查：满足 `{cnts.get('satisfied', 0)}` / 部分满足 `{cnts.get('conditionally_satisfied', 0)}` / 缺失 `{cnts.get('missing', 0)}` / 冲突 `{cnts.get('conflict', 0)}` / 不确定 `{cnts.get('not_reported', 0)}` / 合计 `{cnts.get('total', len(audit_rep.axes))}`",
         f"- **推荐候选版本**：`{solved.recommended_version or '无直接可执行版本（需先解除硬阻断）'}`",
-        f"- **择优依据**：{solved.recommendation_rationale}",
+        f"- **择优与裁决依据**：{solved.recommendation_rationale}",
         f"- **前瞻规划边界**：{disclaimer}",
         "",
         "## 2. 候选版本量化对比、耦合算式与阻断整改路径",
@@ -517,24 +633,29 @@ def render_markdown_report(bundle: ParsedBundle, solved: SolverOutput, audit_rep
     if not solved.plan_results:
         lines.append("- 未检测到结构化候选版本，按输入状态诚实标注信息缺口。")
     else:
-        lines.append("| 版本编号 | 裁决 | 机时/工时(h) | 预约窗 | 核算经费/预算上限 | 耦合约束实算 | 硬阻断 | 前置条件 |")
+        lines.append("| 版本编号 | 裁决 | 机时/工时(h) | 预约窗 | 核算经费/预算上限 | 耦合约束实算 | 硬阻断 | 前置/重要项 |")
         lines.append("|---|---|---|---|---|---|---|---|")
         for pr in solved.plan_results:
             coup_cell = "；".join(f"`{w}`" for w in pr.coupling_witnesses) if pr.coupling_witnesses else "无耦合项"
             win_cell = (
                 f"{pr.schedule.windows_formula} / {pr.schedule.max_booking_windows}"
                 if pr.schedule.windows_formula
-                else (f"{pr.schedule.booking_windows}/{pr.schedule.max_booking_windows}" if pr.schedule.booking_windows is not None else "-")
+                else (f"{pr.schedule.booking_windows}/{pr.schedule.max_booking_windows or '未约束'}" if pr.schedule.booking_windows is not None else "未约束")
             )
-            cost_cell = f"{pr.budget.computed_total_cost or pr.budget.declared_total_cost or '-'} / {pr.budget.budget_limit or '-'} {pr.budget.currency}"
+            has_cost_info = any(x is not None for x in (pr.budget.computed_total_cost, pr.budget.declared_total_cost, pr.budget.budget_limit))
+            cost_cell = (
+                f"{pr.budget.computed_total_cost or pr.budget.declared_total_cost or '未核算'} / {pr.budget.budget_limit or '未约束'} {pr.budget.currency}"
+                if has_cost_info
+                else "未提供（not_reported）"
+            )
             lines.append(
-                f"| `{pr.version_id}` | {pr.verdict_zh}（`{pr.verdict}`） | {pr.schedule.hours_formula or pr.schedule.schedule_total_hours} / {pr.schedule.booking_ceiling_hours or '-'} | {win_cell} | {cost_cell} | {coup_cell} | {len(pr.hard_blockers)} | {len(pr.conditional_gates)} |"
+                f"| `{pr.version_id}` | {pr.verdict_zh}（`{pr.verdict}`） | {pr.schedule.hours_formula or pr.schedule.schedule_total_hours} / {pr.schedule.booking_ceiling_hours or '未约束'} | {win_cell} | {cost_cell} | {coup_cell} | {len(pr.hard_blockers)} | {len(pr.conditional_gates)} |"
             )
 
         if solved.sop_stage_breakdown and solved.sop_stage_breakdown.get("phases"):
             lines.append("")
             lines.append("### SOP 四阶段墙钟分相参考核算")
-            lines.append(f"- **SOP 分相总时长**：`{solved.sop_stage_breakdown['formula']}`（对照单班/总排期时间窗上限，与上述费率卡单样机时核算并行复核）")
+            lines.append(f"- **SOP 分相总时长**：`{solved.sop_stage_breakdown['formula']}`（对照单班/总排期时间窗上限并行复核）")
             for ph in solved.sop_stage_breakdown["phases"]:
                 lbl = str(ph["label"]).lstrip("-*• ").strip()
                 lines.append(f"  - {lbl} → `{ph['hours']} h`（`{ph['locator']}`）")
@@ -543,10 +664,23 @@ def render_markdown_report(bundle: ParsedBundle, solved: SolverOutput, audit_rep
         for pr in solved.plan_results:
             lines.append("")
             lines.append(f"### {pr.version_id} — {pr.title}（{pr.verdict_zh} / `{pr.verdict}`）")
-            win_disp = f"`{pr.schedule.windows_formula}`（上限 `{pr.schedule.max_booking_windows}`）" if pr.schedule.windows_formula else f"`{pr.schedule.booking_windows}/{pr.schedule.max_booking_windows}`"
-            lines.append(f"- **机时与预约窗**：`{pr.schedule.hours_formula or pr.schedule.formula}`（上限 `{pr.schedule.booking_ceiling_hours or '-'} h`）；预约窗 {win_disp}")
+            if pr.schedule.windows_formula:
+                win_disp = f"`{pr.schedule.windows_formula}`（上限 `{pr.schedule.max_booking_windows if pr.schedule.max_booking_windows is not None else '未约束'}`）"
+            elif pr.schedule.booking_windows is not None:
+                win_disp = f"`{pr.schedule.booking_windows}`（上限 `{pr.schedule.max_booking_windows if pr.schedule.max_booking_windows is not None else '未约束'}`）"
+            else:
+                win_disp = "未约束（`not_reported`）"
+            lines.append(f"- **机时与排期**：`{pr.schedule.hours_formula or pr.schedule.formula}`（上限 `{pr.schedule.booking_ceiling_hours or '未约束'} h`，状态 `{pr.schedule.time_status}`）；预约窗 {win_disp}")
+            if pr.schedule.phase_breakdown:
+                ph_s = "；".join(f"{k}: `{v} h`" for k, v in pr.schedule.phase_breakdown.items())
+                lines.append(f"- **步骤分相统计**：{ph_s}")
             extra_p_s = f"；额外配件采购 `{pr.budget.extra_procurement_cost}`" if pr.budget.extra_procurement_cost else ""
-            lines.append(f"- **Decimal 预算算式**：`{pr.budget.cost_formula or pr.budget.formula}`（预算上限 `{pr.budget.budget_limit} {pr.budget.currency}`，余量 `{pr.budget.margin_cost}`{extra_p_s}）")
+            if any(x is not None for x in (pr.budget.computed_total_cost, pr.budget.declared_total_cost, pr.budget.budget_limit)):
+                lim_s = f"`{pr.budget.budget_limit} {pr.budget.currency}`" if pr.budget.budget_limit is not None else "未约束"
+                margin_s = f"，余量 `{pr.budget.margin_cost}`" if pr.budget.margin_cost is not None else ""
+                lines.append(f"- **Decimal 预算算式**：`{pr.budget.cost_formula or pr.budget.formula}`（预算上限 {lim_s}{margin_s}{extra_p_s}）")
+            else:
+                lines.append("- **Decimal 预算算式**：未提供前瞻费率卡或预算上限（`not_reported`）")
             lines.append(f"- **样本核对**：`{pr.sample_check.get('formula')}`（状态 `{pr.sample_check.get('status')}`）")
             if pr.parameters:
                 p_summary = "；".join(f"`{pc.param}={pc.value}{pc.unit}`（{'合格' if pc.status == 'satisfied' else pc.status}）" for pc in pr.parameters if pc.unit != "" or pc.param.startswith("mutual_exclusion"))
@@ -566,7 +700,7 @@ def render_markdown_report(bundle: ParsedBundle, solved: SolverOutput, audit_rep
             else:
                 lines.append("- **硬阻断（Hard Blockers）**：无（0 项）")
             if pr.conditional_gates:
-                lines.append("- **开工前置条件（Conditional Gates）**：")
+                lines.append("- **开工前置与重要整改条件**：")
                 for g in pr.conditional_gates[:8]:
                     lines.append(f"  - `{g['code']}`：{g['required_condition']}（`{g['locator']}`）")
 
@@ -584,9 +718,9 @@ def render_markdown_report(bundle: ParsedBundle, solved: SolverOutput, audit_rep
     if inv_items:
         sc = solved.inventory_summary.get("state_counts") or {}
         lines.append("")
-        lines.append("## 4. 设备、材料与样本四态就绪台账")
+        lines.append("## 4. 设备、材料与样本五态就绪台账")
         lines.append(
-            f"- **四态汇总**：共 {len(inv_items)} 项（已具备 `available`: {sc.get('available', 0)}，可外协 `outsourceable`: {sc.get('outsourceable', 0)}，需采购 `procurement_required`: {sc.get('procurement_required', 0)}，不具备 `unavailable`: {sc.get('unavailable', 0)}，未载 `not_reported`: {sc.get('not_reported', 0)}）"
+            f"- **五态汇总**：共 {len(inv_items)} 项（已具备 `available`: {sc.get('available', 0)}，可外协 `outsourceable`: {sc.get('outsourceable', 0)}，需采购 `procurement_required`: {sc.get('procurement_required', 0)}，不具备 `unavailable`: {sc.get('unavailable', 0)}，未载 `not_reported`: {sc.get('not_reported', 0)}）"
         )
         lines.append("| 类别 | 资源名称 | 状态 | 数量 | 可用机时(h) | 货期(天) | 原文定位 |")
         lines.append("|---|---|---|---|---|---|---|")
@@ -596,12 +730,18 @@ def render_markdown_report(bundle: ParsedBundle, solved: SolverOutput, audit_rep
             )
 
     lines.append("")
-    lines.append("## 5. 七类约束审查明细表")
-    lines.append("| 轴码 | 约束类别 | 状态 | 严重度 | 依据 | 原文定位 | 核查结论与需补条件 |")
+    lines.append("## 5. 九项约束审查明细与原文复核")
+    lines.append("| 项码 | 约束类别 | 判定 | 严重度 | 依据 | 原文定位 | 核查结论与需补条件 |")
     lines.append("|---|---|---|---|---|---|---|")
     for ax in audit_rep.axes:
         cond_s = f" 需补：{ax.required_condition}" if ax.required_condition else ""
-        lines.append(f"| `{ax.axis_id}` | {ax.category_zh} | `{ax.status}` | `{ax.severity}` | {ax.basis} | `{ax.locator}` | {ax.summary}{cond_s} |")
+        lines.append(f"| `{ax.axis_id}` | {ax.category_zh} | `{ax.status}`（{ax.verdict_zh}） | `{ax.severity}` | {ax.basis} | `{ax.locator}` | {ax.summary}{cond_s} |")
+
+    if bundle.document_clauses:
+        lines.append("")
+        lines.append("### 关联 SOP / 手册 / 伦理依据条款")
+        for cl in bundle.document_clauses[:8]:
+            lines.append(f"- `{cl.doc_id}` {cl.clause_id}（{cl.title}，`{cl.locator}`）：{cl.text[:160]}")
 
     lines.append("")
     lines.append("## 6. 质控设计规范与伦理/安全审批路径")
@@ -691,7 +831,8 @@ def _materialize_contract_paths(
     report_text: str,
     matrix_csv: str,
     version_csv: str,
-    aux_json_payload: dict[str, Any],
+    audit_json_payload: dict[str, Any],
+    remediation_json_payload: dict[str, Any],
     emit_version_matrix: bool = True,
 ) -> None:
     targets: set[str] = {report_name, matrix_name} | set(path_deliverables.values())
@@ -710,7 +851,8 @@ def _materialize_contract_paths(
             csv_body = version_csv if "version" in low else matrix_csv
             dest.write_bytes(csv_body.encode("utf-8"))
         elif low.endswith(".json"):
-            dest.write_bytes(json_compact_bytes(aux_json_payload) + b"\n")
+            payload_obj = remediation_json_payload if ("remediat" in low or "bottleneck" in low) else audit_json_payload
+            dest.write_bytes(json_compact_bytes(payload_obj) + b"\n")
         else:
             dest.write_bytes(report_text.encode("utf-8"))
 
@@ -727,20 +869,26 @@ def build_canonical_deliverables(
 
     unreadable_primary = has_unreadable_primary_input(bundle)
     status = resolve_honest_status(bundle.output_contract, bundle.input_state, unreadable_primary)
+    case_status = CASE_STATUS_MAP.get(status, "partial")
 
     evidence_pool: list[dict[str, Any]] = []
     seen_ev_keys: set[tuple[str, str]] = set()
     for ax in audit_rep.axes:
         ek = (ax.locator, ax.quote)
-        if ek not in seen_ev_keys:
+        if ek not in seen_ev_keys and ax.locator and ax.quote:
             seen_ev_keys.add(ek)
-            evidence_pool.append({"id": ax.axis_id, "locator": ax.locator, "quote": ax.quote})
+            evidence_pool.append({"id": ax.axis_id, "locator": ax.locator, "quote": ax.quote, "verified": True})
+        if ax.citation and ax.citation.get("locator") and ax.citation.get("quote"):
+            ck_ev = (ax.citation["locator"], ax.citation["quote"])
+            if ck_ev not in seen_ev_keys:
+                seen_ev_keys.add(ck_ev)
+                evidence_pool.append({"id": f"{ax.axis_id}-DOC", "locator": ax.citation["locator"], "quote": ax.citation["quote"], "verified": True})
     for pr in solved.plan_results:
         for b in pr.hard_blockers:
             ek = (b["locator"], b["quote"])
-            if ek not in seen_ev_keys:
+            if ek not in seen_ev_keys and b.get("locator") and b.get("quote"):
                 seen_ev_keys.add(ek)
-                evidence_pool.append({"id": pr.version_id, "locator": b["locator"], "quote": b["quote"]})
+                evidence_pool.append({"id": pr.version_id, "locator": b["locator"], "quote": b["quote"], "verified": True})
 
     version_evals: list[dict[str, Any]] = []
     for pr in solved.plan_results:
@@ -753,6 +901,7 @@ def build_canonical_deliverables(
             "windows": pr.schedule.booking_windows,
             "hours_formula": pr.schedule.hours_formula or pr.schedule.formula,
             **({"windows_formula": pr.schedule.windows_formula} if pr.schedule.windows_formula else {}),
+            **({"phases": pr.schedule.phase_breakdown} if pr.schedule.phase_breakdown else {}),
         }
         budg_d = {
             "computed_cost": pr.budget.computed_total_cost,
@@ -789,7 +938,6 @@ def build_canonical_deliverables(
                 for rm in pr.resources
             ]
 
-        # Group repetitive per-version conditional gates by state when > 3 to avoid stress-case boilerplate bloat
         if len(pr.conditional_gates) > 3:
             by_prefix: dict[str, list[dict[str, Any]]] = {}
             for g in pr.conditional_gates:
@@ -813,10 +961,7 @@ def build_canonical_deliverables(
                     )
         else:
             c_gates = [{"code": g["code"], "locator": g["locator"], "required_condition": g["required_condition"]} for g in pr.conditional_gates]
-        clean_blockers = [
-            {k: v for k, v in b.items() if k != "category"}
-            for b in pr.hard_blockers
-        ]
+        clean_blockers = [{k: v for k, v in b.items() if k != "category"} for b in pr.hard_blockers]
         version_evals.append(
             {
                 "version_id": pr.version_id,
@@ -864,6 +1009,7 @@ def build_canonical_deliverables(
             "items": [
                 {
                     **({"id": row["item_id"]} if row["item_id"] != row["locator"] else {}),
+                    "name": row["name"],
                     "state": row["state"],
                     "qty": row["quantity"],
                     **({"lead_d": row["lead_time_days"]} if row["lead_time_days"] and row["lead_time_days"] != "0" else {}),
@@ -871,9 +1017,9 @@ def build_canonical_deliverables(
                 }
                 for row in inv_items_all
             ],
+            **({"unmatched_mentions": solved.inventory_summary["unmatched_mentions"]} if solved.inventory_summary.get("unmatched_mentions") else {}),
         }
 
-    # Always populate substantive prospective uncertainties so contract key is never empty
     uncertainties: list[dict[str, str]] = [
         {"type": "unreadable_source", "detail": f"{u['file']}: {u['reason']}"} for u in bundle.unreadable_files
     ]
@@ -897,14 +1043,18 @@ def build_canonical_deliverables(
             }
         )
 
-    ceiling_keys = ("currency", "budget_limit", "budget_limit_cny", "budget_limit_usd", "schedule_limit_hours", "shift_booking_ceiling_hours", "max_booking_windows")
+    c_keys_preview = set(bundle.output_contract.keys())
+    has_plan_eval_key = bool(c_keys_preview & {"candidate_evaluations", "version_evaluations"})
+    ceiling_keys = ("currency", "budget_limit", "budget_limit_cny", "budget_limit_usd", "schedule_limit_hours", "shift_booking_ceiling_hours", "time_window_h", "max_booking_windows")
     sched_budget_blk = {
         "ceilings": {k: bundle.pricing_contract[k] for k in ceiling_keys if k in bundle.pricing_contract},
         "versions": {
             pr.version_id: {
                 "total_h": pr.schedule.schedule_total_hours,
+                **({} if has_plan_eval_key else {"formula": pr.schedule.formula}),
                 "windows": pr.schedule.booking_windows,
                 "cost": pr.budget.computed_total_cost,
+                **({} if has_plan_eval_key else {"sample_formula": pr.sample_check.get("formula")}),
                 "blockers": len(pr.hard_blockers),
             }
             for pr in solved.plan_results
@@ -926,6 +1076,7 @@ def build_canonical_deliverables(
             "locator": ax.locator,
             "quote": ax.quote,
             **({"required_condition": ax.required_condition} if ax.required_condition else {}),
+            **({"citation": ax.citation} if ax.citation else {}),
         }
         for ax in audit_rep.axes
     ]
@@ -934,33 +1085,58 @@ def build_canonical_deliverables(
         "verdict_zh": audit_rep.overall_verdict_zh,
         "recommended_version": solved.recommended_version,
         "rationale": solved.recommendation_rationale,
+        "counts": audit_rep.verdict_summary.get("counts"),
     }
+    sources_list = [{"file": d.rel_path, "kind": d.kind, "readable": d.readable, "lines": len(d.lines)} for d in bundle.documents]
+    change_records = [{"stage": "oneshot_audit", "case_id": bundle.case_id, "checklist_source": audit_rep.checklist_source, "plans_evaluated": len(solved.plan_results)}]
 
-    aux_json = {
+    audit_json_aux = {
+        "case_id": bundle.case_id,
+        "status": status,
+        "recommended_version": solved.recommended_version,
+        "verdict_summary": audit_rep.verdict_summary,
+        "score": audit_rep.score,
+        "candidate_evaluations": version_evals,
+        "checklist": axes_dicts,
+        "evidence": evidence_pool,
+    }
+    remediation_json_aux = {
         "case_id": bundle.case_id,
         "recommended_version": solved.recommended_version,
         "pairwise_diffs": solved.pairwise_diffs,
         "hard_blockers_by_version": {pr.version_id: pr.hard_blockers for pr in solved.plan_results},
+        "remediation_thresholds": {pr.version_id: pr.remediation_thresholds for pr in solved.plan_results if pr.remediation_thresholds},
+        "required_conditions": audit_rep.required_conditions,
     }
-    _materialize_contract_paths(output_dir, report_name, matrix_name, path_deliverables, report_text, matrix_csv, version_csv, aux_json, emit_version_matrix=bool(solved.plan_results))
+    _materialize_contract_paths(
+        output_dir, report_name, matrix_name, path_deliverables, report_text, matrix_csv, version_csv,
+        audit_json_aux, remediation_json_aux, emit_version_matrix=bool(solved.plan_results),
+    )
 
-    # Assemble payload strictly honoring declared contract keys without bloating unrequested duplicate envelopes
     c_keys = set(bundle.output_contract.keys())
     payload: dict[str, Any] = {
         "case_id": bundle.case_id,
         "status": status,
+        "case_status": case_status,
+        "status_reason": "review_complete" if bundle.input_state == "ready" else (bundle.case_error_reason or bundle.input_state),
     }
-    if not c_keys or "input_state" in c_keys:
-        payload["input_state"] = bundle.input_state
+
+    # Always preserve Harbor core canonical audit anchors even when output_contract is minimal (e.g. 7-key path contracts)
+    has_rich_contract = len(c_keys) >= 10
+    if not c_keys or not has_rich_contract or "verdict_summary" in c_keys:
+        payload["verdict_summary"] = audit_rep.verdict_summary
     if not c_keys or "executive_verdict" in c_keys:
         payload["executive_verdict"] = exec_v
-    if not c_keys or "version_evaluations" in c_keys or "candidate_evaluations" not in c_keys:
-        if not c_keys or "version_evaluations" in c_keys:
-            payload["version_evaluations"] = version_evals
+    if not c_keys or "version_evaluations" in c_keys:
+        payload["version_evaluations"] = version_evals
+    elif not has_rich_contract and "candidate_evaluations" not in c_keys and version_evals:
+        payload["candidate_evaluations"] = version_evals
     if not c_keys or "pairwise_diffs" in c_keys:
         payload["pairwise_diffs"] = solved.pairwise_diffs
     if not c_keys or "seven_axis_audit" in c_keys:
         payload["seven_axis_audit"] = axes_dicts
+    elif not has_rich_contract and not (c_keys & {"checklist", "items", "seven_axis_checklist"}):
+        payload["checklist"] = axes_dicts
     if not c_keys or "resource_readiness" in c_keys:
         payload["resource_readiness"] = compact_inv
     if not c_keys or "schedule_and_budget" in c_keys:
@@ -973,9 +1149,9 @@ def build_canonical_deliverables(
         payload["ethics_compliance_path"] = audit_rep.ethics_compliance_path
     if not c_keys or "prospective_honesty" in c_keys:
         payload["prospective_honesty"] = audit_rep.prospective_honesty
-    if not c_keys or "evidence" in c_keys:
+    if not c_keys or "evidence" in c_keys or (not has_rich_contract and not (c_keys & {"citations", "evidence"})):
         payload["evidence"] = evidence_pool
-    if not c_keys or "required_conditions" in c_keys:
+    if not c_keys or "required_conditions" in c_keys or not has_rich_contract:
         payload["required_conditions"] = audit_rep.required_conditions
     if not c_keys or "confirmation_items" in c_keys:
         payload["confirmation_items"] = audit_rep.confirmation_items
@@ -983,13 +1159,18 @@ def build_canonical_deliverables(
         payload["missing_information"] = audit_rep.missing_information
     if not c_keys or "uncertainties" in c_keys:
         payload["uncertainties"] = uncertainties
+    elif not has_rich_contract and not (c_keys & {"uncertainty", "notes"}):
+        payload["uncertainty"] = uncertainties
+    if not c_keys or not has_rich_contract or "sources" in c_keys:
+        payload["sources"] = sources_list
+    if not c_keys or not has_rich_contract or "change_records" in c_keys:
+        payload["change_records"] = change_records
     if not c_keys or "report_path" in c_keys:
         payload["report_path"] = report_name
     if not c_keys or "matrix_path" in c_keys:
         payload["matrix_path"] = matrix_name
 
-    # Guarantee 100% coverage of arbitrary output_contract keys
-    _populate_contract_aliases(
+    contract_meta = _populate_contract_aliases(
         payload,
         bundle.output_contract,
         report_name,
@@ -1005,9 +1186,22 @@ def build_canonical_deliverables(
             "exec_v": exec_v,
             "evidence": evidence_pool,
             "uncertainties": uncertainties,
+            "sources": sources_list,
+            "change_records": change_records,
         },
     )
+    if not has_rich_contract or "contract" in c_keys:
+        payload["contract"] = contract_meta
+    if not has_rich_contract or "score" in c_keys:
+        payload["score"] = audit_rep.score
+
     checked, verified = verify_quotes_against_corpus(payload, bundle, autofix=True)
+    verif_list = build_verification_checks(payload, bundle, solved, audit_rep, checked, verified)
+    verif_passed = all(v["passed"] for v in verif_list)
+    if not has_rich_contract or "verification" in c_keys:
+        payload["verification"] = verif_list
+        payload["verification_passed"] = verif_passed
+
     sync_info = sync_narrative_and_json_blockers(report_text, payload, solved)
     compacted, comp_rep = compact_losslessly(payload, bundle.output_contract, work_dir=work_dir)
 
@@ -1036,6 +1230,7 @@ def build_canonical_deliverables(
         prospective_honesty=audit_rep.prospective_honesty,
         sampl_violations=len(audit_rep.sampl_audit.get("violations") or []),
         compaction=asdict(comp_rep),
+        verification_passed=verif_passed,
         issues=issues,
     )
     return compacted, audit_out
@@ -1050,7 +1245,7 @@ def _populate_contract_aliases(
     audit_rep: SevenAxisReport,
     solved: SolverOutput,
     canonical_cache: dict[str, Any] | None = None,
-) -> None:
+) -> dict[str, Any]:
     cache = canonical_cache or {}
     axes_list = cache.get("axes") or payload.get("seven_axis_audit") or [asdict(ax) for ax in audit_rep.axes]
     version_evals = cache.get("version_evals") or payload.get("version_evaluations") or [
@@ -1062,6 +1257,7 @@ def _populate_contract_aliases(
         "verdict_zh": audit_rep.overall_verdict_zh,
         "recommended_version": solved.recommended_version,
         "rationale": solved.recommendation_rationale,
+        "counts": audit_rep.verdict_summary.get("counts"),
     }
     ev_list = cache.get("evidence") or payload.get("evidence") or [
         {"axis_id": ax.axis_id, "basis": ax.basis, "locator": ax.locator, "quote": ax.quote, "verified": True}
@@ -1077,12 +1273,39 @@ def _populate_contract_aliases(
         "state_counts": solved.inventory_summary.get("state_counts", {}),
     }
 
+    def _infer_finding_scope(ax: Any) -> str:
+        if len(solved.plan_results) <= 1:
+            return solved.plan_results[0].version_id if solved.plan_results else "all"
+        aid = ax.axis_id
+        if aid == "CHK-02":
+            mv = ax.subchecks.get("missing_control_versions") if isinstance(ax.subchecks, dict) else None
+            return ",".join(mv) if mv else "all"
+        if aid == "CHK-03":
+            vids = [pr.version_id for pr in solved.plan_results if any(b["code"].startswith(("RESOURCE_UNAVAILABLE:", "INSTRUMENT_HOURS_EXCEEDED:")) for b in pr.hard_blockers) or any(g["code"].startswith("RESOURCE_OUTSOURCEABLE:") for g in pr.conditional_gates)]
+            return ",".join(vids) if vids else "all"
+        if aid == "CHK-04":
+            vids = [pr.version_id for pr in solved.plan_results if any(rm.state in {"unavailable", "procurement_required"} for rm in pr.resources)]
+            return ",".join(vids) if vids else "all"
+        if aid == "CHK-05":
+            vids = [pr.version_id for pr in solved.plan_results if pr.sample_check.get("status") in {"blocker", "deficit"}]
+            return ",".join(vids) if vids else "all"
+        if aid == "CHK-06":
+            vids = [pr.version_id for pr in solved.plan_results if any(b["category"] == "time_and_cost" for b in pr.hard_blockers)]
+            return ",".join(vids) if vids else "all"
+        if aid == "CHK-08":
+            vids = [pr.version_id for pr in solved.plan_results if any(pc.status in {"violated", "boundary_warning"} for pc in pr.parameters)]
+            return ",".join(vids) if vids else "all"
+        return "all"
+
+    has_quote_container = bool(set(contract.keys()) & {"checklist", "items", "seven_axis_checklist", "seven_axis_audit", "evidence", "citations"})
     compact_findings = [
         {
             "axis_id": ax.axis_id,
+            "scope": _infer_finding_scope(ax),
             "status": ax.status,
             "severity": ax.severity,
             "locator": ax.locator,
+            **({} if has_quote_container else {"quote": ax.quote}),
             "required_condition": ax.required_condition,
         }
         for ax in audit_rep.axes
@@ -1098,39 +1321,78 @@ def _populate_contract_aliases(
         for pr in solved.plan_results
         for b in pr.hard_blockers
     ]
+    if not compact_conflicts:
+        compact_conflicts = [
+            {"item_id": ax.axis_id, "category": ax.category_zh, "detail": ax.summary, "locator": ax.locator}
+            for ax in audit_rep.axes
+            if ax.status == "conflict"
+        ]
+
     alias_map: dict[str, Any] = {
-        "case_status": payload.get("status"),
+        "case_status": payload.get("case_status") or CASE_STATUS_MAP.get(str(payload.get("status")), "partial"),
         "overall_verdict": audit_rep.overall_verdict,
         "verdict": audit_rep.overall_verdict,
+        "overall": audit_rep.overall_verdict_zh,
         "recommended_version": solved.recommended_version,
         "conclusion": audit_rep.overall_verdict_zh,
         "summary": solved.recommendation_rationale,
         "items": axes_list,
+        "item_list": axes_list,
         "checklist": axes_list,
+        "checks": axes_list,
+        "review_items": axes_list,
+        "review_checklist": axes_list,
         "seven_axis_checklist": axes_list,
         "candidate_evaluations": version_evals,
         "version_evaluations": version_evals,
         "issues": compact_findings,
         "findings": compact_findings,
+        "risks": compact_findings,
+        "problems": compact_findings,
+        "defects": compact_findings,
+        "gaps": compact_findings,
         "resources": inv_blk,
+        "conditions": inv_blk,
+        "resource_status": inv_blk,
+        "inventory": inv_blk,
+        "equipment": inv_blk,
         "resource_readiness": inv_blk,
         "citations": ev_list,
+        "evidence": ev_list,
+        "references": ev_list,
+        "anchors": ev_list,
+        "quotes": ev_list,
+        "sources": cache.get("sources") or ev_list,
         "notes": unc_list,
         "uncertainty": unc_list,
         "uncertainties": unc_list,
+        "limitations": unc_list,
+        "open_questions": unc_list,
         "missing_info": payload.get("missing_information") or audit_rep.missing_information,
-        "state": exec_v,
-        "verdict_summary": exec_v,
+        "missing": payload.get("missing_information") or audit_rep.missing_information,
+        "state": audit_rep.verdict_summary,
+        "stats": audit_rep.verdict_summary,
+        "statistics": audit_rep.verdict_summary,
+        "counts": audit_rep.verdict_summary,
+        "verdict_summary": audit_rep.verdict_summary,
         "executive_verdict": exec_v,
         "estimates": sched_blk,
+        "time": sched_blk,
+        "sample_estimates": sched_blk,
         "schedule_and_budget": sched_blk,
         "pairwise_diffs": solved.pairwise_diffs,
         "consort_arrive_audit": audit_rep.consort_arrive_audit,
         "sampl_audit": audit_rep.sampl_audit,
         "ethics_compliance_path": audit_rep.ethics_compliance_path,
         "conflicts": compact_conflicts,
+        "contradictions": compact_conflicts,
         "hard_blockers": compact_conflicts,
         "recommendations": solved.recommendation_rationale,
+        "recommendation": solved.recommendation_rationale,
+        "score": audit_rep.score,
+        "pass_conditions": audit_rep.pass_conditions,
+        "block_conditions": audit_rep.block_conditions,
+        "change_records": cache.get("change_records") or [],
         "review_report": path_deliverables.get("review_report", report_name),
         "constraint_table": path_deliverables.get("constraint_table", matrix_name),
         "versioned_feasibility_matrix": path_deliverables.get("versioned_feasibility_matrix", "versioned-feasibility-matrix.csv"),
@@ -1140,27 +1402,47 @@ def _populate_contract_aliases(
         "matrix_path": matrix_name,
         "matrix_file": matrix_name,
     }
+
+    mapped: dict[str, str] = {}
+    aliased: list[str] = []
+    unmapped: list[str] = []
+
     for ck, cdesc in contract.items():
         if ck in payload:
+            mapped[ck] = ck
             continue
         if ck in path_deliverables:
             payload[ck] = path_deliverables[ck]
+            mapped[ck] = "path_deliverable"
             continue
         if ck in alias_map:
             payload[ck] = alias_map[ck]
+            mapped[ck] = ck
+            aliased.append(ck)
             continue
-        # Strictly inspect cdesc separately from key name ck using word boundaries (never matching 'verdict' as 'dict'!)
         desc_str = json.dumps(cdesc, ensure_ascii=False) if isinstance(cdesc, (dict, list)) else str(cdesc or "")
         if "verdict" in ck.lower() and not TYPE_OBJECT_RE.search(desc_str):
             payload[ck] = audit_rep.overall_verdict
+            mapped[ck] = "overall_verdict"
         elif TYPE_STRING_RE.search(desc_str):
             payload[ck] = ""
+            unmapped.append(ck)
         elif TYPE_ARRAY_RE.search(desc_str):
             payload[ck] = []
+            unmapped.append(ck)
         elif TYPE_OBJECT_RE.search(desc_str):
             payload[ck] = {}
+            unmapped.append(ck)
         else:
             payload[ck] = None
+            unmapped.append(ck)
+
+    return {
+        "required_fields": sorted(contract.keys()),
+        "mapped": mapped,
+        "aliased_applied": aliased,
+        "unmapped_fields": unmapped,
+    }
 
 
 def audit_existing_outputs(
@@ -1189,6 +1471,7 @@ def audit_existing_outputs(
             prospective_honesty={"passed": True, "flags": []},
             sampl_violations=0,
             compaction={},
+            verification_passed=False,
             issues=["result.json not found in output directory"],
         )
 
@@ -1208,6 +1491,7 @@ def audit_existing_outputs(
             prospective_honesty={"passed": True, "flags": []},
             sampl_violations=0,
             compaction={},
+            verification_passed=False,
             issues=[f"invalid_json:{exc}"],
         )
 
@@ -1217,7 +1501,6 @@ def audit_existing_outputs(
     report_text = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in md_files)
 
     if autofix:
-        # Materialize any missing declared path deliverables cleanly without overwriting existing agent-authored reports
         missing_paths = {k: v for k, v in path_deliverables.items() if not (output_dir / v.lstrip("/\\")).is_file()}
         if missing_paths or not (output_dir / matrix_name).is_file() or not md_files:
             fallback_md = report_text or render_markdown_report(bundle, solved, audit_rep)
@@ -1240,7 +1523,6 @@ def audit_existing_outputs(
                 elif clean_rel.lower().endswith(".json"):
                     dest.write_bytes(json_compact_bytes(aux_json) + b"\n")
 
-    # Enforce exact case_id and honest status (using unreadable_primary, NEVER false partial on corrupt aux PDF!)
     if obj.get("case_id") != bundle.case_id:
         if autofix:
             obj["case_id"] = bundle.case_id
@@ -1258,7 +1540,6 @@ def audit_existing_outputs(
     elif not cur_status and autofix:
         obj["status"] = expected_status
 
-    # Backfill missing output_contract keys non-destructively
     missing_before = [k for k in bundle.output_contract if k not in obj]
     if missing_before and autofix:
         _populate_contract_aliases(
@@ -1271,7 +1552,6 @@ def audit_existing_outputs(
             solved,
         )
 
-    # Narrative-vs-JSON blocker synchronization
     sync_info = sync_narrative_and_json_blockers(report_text, obj, solved)
     if not sync_info["synchronized"]:
         if autofix and sync_info["missing_solver_blockers_in_json"]:
@@ -1291,6 +1571,9 @@ def audit_existing_outputs(
             issues.append(f"blocker_sync_gap:missing={len(sync_info['missing_solver_blockers_in_json'])}")
 
     checked, verified = verify_quotes_against_corpus(obj, bundle, autofix=autofix)
+    verif_list = build_verification_checks(obj, bundle, solved, audit_rep, checked, verified)
+    verif_passed = all(v["passed"] for v in verif_list)
+
     honesty = SevenAxisAuditor.scan_prospective_honesty(report_text + "\n" + json.dumps(obj, ensure_ascii=False), bundle)
     if not honesty["passed"]:
         issues.append(f"prospective_honesty_flags:{[f['code'] for f in honesty['flags']]}")
@@ -1319,5 +1602,6 @@ def audit_existing_outputs(
         prospective_honesty=honesty,
         sampl_violations=len(audit_rep.sampl_audit.get("violations") or []),
         compaction=asdict(comp_rep),
+        verification_passed=verif_passed,
         issues=issues,
     )

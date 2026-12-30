@@ -1,6 +1,6 @@
 skill:
   name: exp-feasibility-seven-axis-auditor
-  version: 1.0.0
+  version: 2.0.0
   entry: SKILL.md
   license: MIT
 
@@ -16,6 +16,7 @@ runtime:
     - pandas
   optional_fallback: "All third-party parsers are wrapped in try/except ImportError with pure stdlib fallbacks."
   network: false
+  deterministic: true
 
 io:
   input_dir: /input
@@ -35,14 +36,25 @@ artifacts:
     - scripts/feasibility_gate_lab/seven_axis_auditor.py
     - scripts/feasibility_gate_lab/lossless_packager.py
     - scripts/feasibility_gate_lab/selftest_runner.py
+  assets:
+    - assets/review_catalog.json
   references:
     - references/seven_axis_rubric.md
     - references/sop_schedule_and_sampl_rules.md
+    - references/contract_and_evidence_spec.md
   examples:
     - examples/membrane_filtration_feasibility/case.json
     - examples/membrane_filtration_feasibility/task.md
     - examples/membrane_filtration_feasibility/tff_ceramic_sop.md
     - examples/membrane_filtration_feasibility/facility_inventory.csv
+
+outputs:
+  primary: result.json
+  companions:
+    - feasibility_report.md
+    - seven_axis_matrix.csv
+    - version_comparison_matrix.csv
+  multi_case_dir: cases
 
 limits:
   max_files: 50

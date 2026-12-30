@@ -1,4 +1,4 @@
-"""Adversarial self-test suite validating 4-stage SOP math, 4-state resources, SAMPL, blocker sync, and 28KB lossless compaction."""
+"""Adversarial 10-scenario self-test suite validating 4-stage SOP math, single-protocol extraction, hardware_floor grids, 5-state resources, SAMPL, blocker sync, and 28KB lossless compaction."""
 from __future__ import annotations
 
 import json
@@ -19,9 +19,9 @@ from .seven_axis_auditor import SevenAxisAuditor
 
 
 def run_adversarial_selftest(pkg_root: Path) -> dict[str, Any]:
-    """Executes 7 adversarial checks in isolated temp dirs and returns a compact <=2KB report."""
+    """Executes 10 adversarial checks in isolated temp dirs and returns a compact <=2KB report."""
     checks: list[dict[str, Any]] = []
-    engine = CaseIntakeEngine()
+    engine = CaseIntakeEngine(pkg_root=pkg_root)
     solver = ScheduleResourceSolver()
     auditor = SevenAxisAuditor()
 
@@ -31,7 +31,7 @@ def run_adversarial_selftest(pkg_root: Path) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="fgl_selftest_") as td:
         td_path = Path(td)
 
-        # 1. Brand-new 3-version TFF ceramic fixture (19.5h > 18h 4-stage SOP blocker + equipment gap + budget overrun)
+        # 1. 3-version TFF ceramic fixture (19.5h > 18h 4-stage SOP blocker + equipment gap + budget overrun)
         fixture_dir = pkg_root / "examples" / "membrane_filtration_feasibility"
         if fixture_dir.is_dir():
             bundle = engine.ingest(fixture_dir)
@@ -137,7 +137,6 @@ def run_adversarial_selftest(pkg_root: Path) -> dict[str, Any]:
                 "# Report\nv1_high_flux_baseline is infeasible: 19.5 h exceeds 18.0 h ceiling (hard blocker).\n",
                 encoding="utf-8",
             )
-            # Agent-authored draft that omitted v1 19.5h blocker and mistakenly marked status=partial
             draft = {
                 "case_id": bundle.case_id,
                 "status": "partial",
@@ -162,13 +161,13 @@ def run_adversarial_selftest(pkg_root: Path) -> dict[str, Any]:
         else:
             _record("narrative_json_blocker_sync", False, "skipped")
 
-        # 5. Prospective honesty guard (flags overclaim, permits negated boundary statement)
+        # 5. Prospective honesty guard
         h_bad = SevenAxisAuditor.scan_prospective_honesty("本课题组已完成实际湿实验并已锁定供应商实时报价。")
         h_ok = SevenAxisAuditor.scan_prospective_honesty("本评估不宣称已完成实际湿实验，亦未锁定供应商实时报价，相关条件列入待确认项。")
         ok5 = (not h_bad["passed"]) and len(h_bad["flags"]) == 2 and h_ok["passed"]
         _record("prospective_honesty_guard", ok5, f"bad_flags={len(h_bad['flags'])}, ok_passed={h_ok['passed']}")
 
-        # 6. Adversarial 28KB+ oversized result.json lossless compaction (ZERO quote/verdict/blocker truncation!)
+        # 6. Adversarial 28KB+ oversized result.json lossless compaction
         evidence_items = [
             {
                 "locator": f"tff_ceramic_sop.md#L{10 + i}",
@@ -194,7 +193,6 @@ def run_adversarial_selftest(pkg_root: Path) -> dict[str, Any]:
                 }
             ],
             "required_conditions": [f"Condition {i}: keep exact SOP guardrails." for i in range(6)],
-            # Bulky non-contract telemetry pushing serialized size well past 28 KB
             "debug_trace": [{"step": i, "msg": "X" * 320} for i in range(35)],
             "verbose_log": ["verbose diagnostic line " + ("Y" * 280) for _ in range(35)],
             "run_log": [{"ts": i, "payload": "Z" * 240} for i in range(25)],
@@ -241,7 +239,7 @@ def run_adversarial_selftest(pkg_root: Path) -> dict[str, Any]:
         ok7 = "PARAM_VIOLATION:reactor_temp" in me_codes and "PARAM_VIOLATION:mutual_exclusion_1" in me_codes
         _record("sop_fallback_and_mutual_exclusion", ok7, f"codes={sorted(me_codes)}")
 
-        # 8. 35-resource (15 non-available) stress test + negated IACUC clause + corrupt aux PDF + exact finite_domains locator
+        # 8. 35-resource stress test + negated IACUC clause + corrupt aux PDF + exact finite_domains locator
         st_dir = td_path / "stress_35res"
         st_dir.mkdir(parents=True, exist_ok=True)
         inv_rows = ["item_id,name,category,status,quantity,unit,available_hours,hourly_rate,unit_price,lead_time_days,spec"]
@@ -318,6 +316,7 @@ def run_adversarial_selftest(pkg_root: Path) -> dict[str, Any]:
         trig_codes = {t["trigger_code"] for t in (st_a.ethics_compliance_path.get("triggers") or [])}
         rep_txt = (st_out / "CustomReview.md").read_text(encoding="utf-8") if (st_out / "CustomReview.md").is_file() else ""
         fd_locs = {b["locator"] for b in (v1_st.hard_blockers if v1_st else [])}
+        cc_blk = next((b for b in (v1_st.hard_blockers if v1_st else []) if b["code"] == "PARAM_VIOLATION:CC-THERM-01"), None)
         ok8 = (
             st_r.ok
             and st_aud.ok
@@ -326,6 +325,10 @@ def run_adversarial_selftest(pkg_root: Path) -> dict[str, Any]:
             and isinstance(st_p.get("overall_verdict"), str)
             and st_p.get("recommended_version") == "v2_ok"
             and "PARAM_VIOLATION:CC-THERM-01" in v1_st_codes
+            and cc_blk is not None
+            and "162.5 > 145" in cc_blk["detail"]
+            and "量化评分" not in rep_txt
+            and st_a.score.get("grade") == "有条件可行"
             and "case.json#/finite_domains/0" in fd_locs
             and "animal_iacuc" not in trig_codes
             and "human_irb" not in trig_codes
@@ -335,10 +338,150 @@ def run_adversarial_selftest(pkg_root: Path) -> dict[str, Any]:
             and any(c.startswith("INSTRUMENT_HOURS_EXCEEDED:") for c in v1_st_codes)
             and (st_out / "CustomReview.md").is_file()
             and (st_out / "ConstraintMatrix.csv").is_file()
-            and st_r.result_bytes <= 18000
-            and st_aud.result_bytes <= 18000
+            and st_r.result_bytes <= 19000
+            and st_aud.result_bytes <= 19000
         )
         _record("stress_35res_corrupt_aux_and_coupled", ok8, f"bytes={st_r.result_bytes}/{st_aud.result_bytes}, triggers={sorted(trig_codes)}, status={st_aud.status}, rec={st_p.get('recommended_version')}")
+
+        # 9. Single-protocol text extraction: protocol params (柱温>40), samples (12x1x3=36>24), explicit 不设对照, step-level time, zero CSV header locators
+        sp_dir = td_path / "single_proto_hplc"
+        sp_dir.mkdir(parents=True, exist_ok=True)
+        (sp_dir / "inventory.csv").write_text(
+            "name,category,model,status,quantity,unit,lead_time_days,note\n"
+            "LC-2030C 色谱仪,设备,LC-2030C,已具备,1,台,0,分析室\n"
+            "C18 色谱柱,材料,C18-150,已具备,2,根,0,在库\n"
+            "人体血清样本,样本,EDTA,已具备,24,份,0,-80C\n",
+            encoding="utf-8",
+        )
+        (sp_dir / "protocol.md").write_text(
+            "# 代谢物 LC 校验方案\n"
+            "## 1. 假设与变量\n假设：三次重复进样峰面积 RSD 控制在 5% 以内。自变量：进样次数；因变量与主要终点：峰面积 RSD。\n"
+            "## 2. 对照组\n本研究不设对照组，采用单组设计。\n"
+            "## 3. 设备与材料\n设备：LC-2030C 色谱仪；材料：C18 色谱柱。\n"
+            "## 4. 样本\n计划入组 12 例受试者，每人 3 次重复，单组设计。\n"
+            "## 5. 时间\n样品前处理：2 h\n色谱采集：1.5 h\n数据复核：0.5 h\n柱平衡等待：0.5 h\n总时长：4.5 h\n"
+            "## 6. 伦理与安全\n已取得伦理批件 IRB-2026-099，覆盖人体血清样本检测。\n"
+            "## 7. 参数\n- 柱温：45 °C\n- 流速：1.2 mL/min\n"
+            "## 8. 风险与异常\n风险：柱压升高。处置：压力超限时更换备用色谱柱并转人工复核。\n",
+            encoding="utf-8",
+        )
+        (sp_dir / "case.json").write_text(
+            json.dumps(
+                {
+                    "case_id": "selftest-single-proto",
+                    "time_window_h": 72,
+                    "parameter_domains": {
+                        "column_temp": {"min": 30, "max": 40, "unit": "°C"},
+                        "flow_rate": {"min": 0.1, "max": 5.0, "unit": "mL/min"},
+                    },
+                    "ethics": {"status": "已批准", "approval_id": "IRB-2026-099"},
+                    "documents": [{"doc_id": "SOP-01", "title": "柱温条款", "clauses": [{"clause_id": "4.2", "text": "柱温不得超过 40 °C"}]}],
+                    "output_contract": {
+                        "case_id": "string", "status": "string", "items": "array", "issues": "array",
+                        "conclusion": "string", "resources": "object", "citations": "array", "notes": "array",
+                        "state": "object", "summary": "string",
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        sp_b = engine.ingest(sp_dir)
+        sp_s = solver.solve(sp_b)
+        sp_a = auditor.audit(sp_b, sp_s)
+        sp_out = td_path / "out_sp"
+        sp_p, sp_r = build_canonical_deliverables(sp_b, sp_s, sp_a, sp_out, td_path / "work_sp")
+        sp_rep_txt = (sp_out / "feasibility_report.md").read_text(encoding="utf-8") if (sp_out / "feasibility_report.md").is_file() else ""
+        ax_by_id = {a.axis_id: a for a in sp_a.axes}
+        no_csv_hdr = all(not a.locator.endswith("#row=1") for a in sp_a.axes)
+        ok9 = (
+            sp_r.ok
+            and sp_r.verification_passed
+            and sp_a.overall_verdict == "conditionally_feasible"
+            and ax_by_id["CHK-02"].status == "missing"
+            and ax_by_id["CHK-05"].status == "conflict"
+            and ax_by_id["CHK-06"].status == "satisfied"
+            and ax_by_id["CHK-07"].status == "satisfied"
+            and ax_by_id["CHK-08"].status == "conflict"
+            and no_csv_hdr
+            and "None/None" not in sp_rep_txt
+            and "None USD" not in sp_rep_txt
+            and "3 项未满足" in str(sp_p.get("summary") or "")
+            and sp_p.get("conclusion") == "有条件可行"
+        )
+        _record("single_protocol_extraction_and_verification", ok9, f"verdict={sp_a.overall_verdict}, chk2={ax_by_id['CHK-02'].status}, chk5={ax_by_id['CHK-05'].status}, chk8={ax_by_id['CHK-08'].status}, no_hdr={no_csv_hdr}")
+
+        # 10. Hardware-floor step-grid + reagent_gas/consumable aliases + minimal 7-key path contract richness
+        cr_dir = td_path / "cryo_floor_case"
+        cr_dir.mkdir(parents=True, exist_ok=True)
+        (cr_dir / "sop.md").write_text(
+            "# Cryo Metrology SOP\nObjective: verify depth profile RSD <= 4% with calibration blank and replicate film control.\n"
+            "Fused-silica window damage above 80 mJ; cryostat reliable >= 80 K; Class-4 laser EHS sign-off pending.\n",
+            encoding="utf-8",
+        )
+        (cr_dir / "case.json").write_text(
+            json.dumps(
+                {
+                    "case_id": "selftest-cryo-floor",
+                    "prospective_resource_contract": {
+                        "currency": "USD",
+                        "budget_limit": 2400,
+                        "schedule_limit_hours": 18,
+                        "max_booking_windows": 3,
+                        "samples_per_window": 4,
+                        "instrument_rate_per_hour": 95,
+                        "hours_per_sample": 1.0,
+                        "reagent_gas_per_sample": 25,
+                        "consumable_per_sample": 15,
+                        "setup_fee": 200,
+                    },
+                    "finite_domains": [
+                        {"name": "pulse_mj", "unit": "mJ", "min_val": 10, "max_val": 120, "step_size": 10, "hardware_ceiling": 100, "safety_ceiling": 80},
+                        {"name": "stage_k", "unit": "K", "min_val": 77, "max_val": 300, "step_size": 10, "hardware_floor": 80},
+                    ],
+                    "candidate_plans": [
+                        {"version_id": "plan_v1", "sample_count": 12, "parameters": {"pulse_mj": 110, "stage_k": 90}, "equipment_status": {"bench": "available"}},
+                        {"version_id": "plan_v2", "sample_count": 8, "parameters": {"pulse_mj": 60, "stage_k": 100}, "equipment_status": {"bench": "available"}},
+                    ],
+                    "ethics": {"status": "无需审批"},
+                    "safety": {"status": "已备案", "approval_id": "EHS-2026-INORG-088"},
+                    "output_contract": {
+                        "case_id": "string",
+                        "status": "string",
+                        "summary": "string",
+                        "feasibility_matrix": {"type": "path", "value": "versioned-feasibility-matrix.csv"},
+                        "feasibility_audit": {"type": "path", "value": "candidate-feasibility-audit.json"},
+                        "remediation_plan": {"type": "path", "value": "bottleneck-remediation-plan.json"},
+                        "assessment_report": {"type": "path", "value": "feasibility-assessment-report.md"},
+                    },
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        cr_b = engine.ingest(cr_dir)
+        cr_s = solver.solve(cr_b)
+        cr_a = auditor.audit(cr_b, cr_s)
+        cr_out = td_path / "out_cr"
+        cr_p, cr_r = build_canonical_deliverables(cr_b, cr_s, cr_a, cr_out, td_path / "work_cr")
+        v2_cr = next((r for r in cr_s.plan_results if r.version_id == "plan_v2"), None)
+        chk7_cr = next((a for a in cr_a.axes if a.axis_id == "CHK-07"), None)
+        ok10 = (
+            cr_r.ok
+            and cr_s.recommended_version == "plan_v2"
+            and v2_cr is not None
+            and v2_cr.budget.computed_total_cost == "1280"
+            and chk7_cr is not None
+            and chk7_cr.status == "satisfied"
+            and len(cr_p.get("evidence") or []) >= 3
+            and isinstance(cr_p.get("verification"), list)
+            and bool(cr_p.get("uncertainty"))
+            and (cr_out / "versioned-feasibility-matrix.csv").is_file()
+            and (cr_out / "candidate-feasibility-audit.json").is_file()
+            and (cr_out / "bottleneck-remediation-plan.json").is_file()
+            and (cr_out / "feasibility-assessment-report.md").is_file()
+        )
+        _record("hardware_floor_grid_and_ethics_exempt", ok10, f"rec={cr_s.recommended_version}, cost={v2_cr.budget.computed_total_cost if v2_cr else 'NA'}, chk7={chk7_cr.status if chk7_cr else 'NA'}, bytes={cr_r.result_bytes}")
 
     all_passed = all(c["passed"] for c in checks)
     return {

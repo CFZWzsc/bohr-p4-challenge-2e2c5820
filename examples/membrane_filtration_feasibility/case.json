@@ -77,6 +77,19 @@
     "hazard": "2% NaOH / 0.5% HNO3 corrosive CIP loop & pressurized ceramic housing",
     "lead_time_days": "5-7工作日"
   },
+  "documents": [
+    {
+      "doc_id": "SOP-TFF-2026-04",
+      "title": "陶瓷超滤切向流中试安全与排期规程",
+      "version": "2.0",
+      "clauses": [
+        {
+          "clause_id": "3.1",
+          "text": "跨膜压安全上限不得超过 3.0 bar，单班四阶段总工时（准备+运行+清洗+质控）不得超过 18.0 h。"
+        }
+      ]
+    }
+  ],
   "candidate_plans": [
     {
       "version_id": "v1_high_flux_baseline",

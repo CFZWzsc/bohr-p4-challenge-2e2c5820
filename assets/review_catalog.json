@@ -1,0 +1,104 @@
+{
+  "catalog_schema": "feasibility-gate-lab-catalog-v2",
+  "checkpoints": [
+    {
+      "axis_id": "CHK-01",
+      "category": "hypothesis_and_variables",
+      "category_zh": "假设与变量",
+      "prompt_question": "实验方案是否界定可证伪研究假设，并与自变量、因变量及量化主要终点成对绑定？",
+      "default_severity": "major",
+      "evidence_basis": "实验方法学与 SOP 设计条款",
+      "pass_condition": "同一方案内同时写明可检验假设、受控自变量、可测量因变量/主要终点及量化判读标准。",
+      "block_condition": "缺少可检验假设或主要终点不可量化，导致试验结果无法判读。",
+      "decision_guide": "假设与可测量变量/终点同时具备判 satisfied；仅写其一判 conditionally_satisfied；均未给出判 missing。"
+    },
+    {
+      "axis_id": "CHK-02",
+      "category": "controls_and_design",
+      "category_zh": "对照与统计设计",
+      "prompt_question": "是否设置阴性/空白与阳性/参比对照、平行重复及合规统计/偏倚控制方案？",
+      "default_severity": "major",
+      "evidence_basis": "SOP 质控条款 / CONSORT 2025 / ARRIVE 2.0 / SAMPL",
+      "pass_condition": "明确空白/阴性对照与阳性/参比对照（或合理豁免说明）、平行重复及对应设计规范，且无 SAMPL 违规。",
+      "block_condition": "明示不设对照、对照缺失致处理效应不可分辨，或统计方案存在裸 NS / 阈限型 p<0.05 违规。",
+      "decision_guide": "明示不设对照判 missing；SAMPL 违规判 conflict；双对照与重复/质控齐备判 satisfied；仅具部分要素判 conditionally_satisfied。"
+    },
+    {
+      "axis_id": "CHK-03",
+      "category": "equipment_readiness",
+      "category_zh": "设备状态与可用机时",
+      "prompt_question": "方案点名仪器型号、精度及占用机时是否在台账中处于可用状态且未超单机容量？",
+      "default_severity": "major",
+      "evidence_basis": "仪器设备台账与操作手册",
+      "pass_condition": "核心仪器均命中台账、状态为 available 且预计占用机时不超过单机可用机时。",
+      "block_condition": "关键设备处于 unavailable（停机/报废/待校准/不具备）或计划机时超出单机可用上限。",
+      "decision_guide": "不具备或超单机容量判 conflict；需外协/采购判 conditionally_satisfied；台账缺载或未提供清单判 not_reported。"
+    },
+    {
+      "axis_id": "CHK-04",
+      "category": "materials_and_consumables",
+      "category_zh": "材料耗材与配件库存",
+      "prompt_question": "关键试剂、耗材、色谱柱或定制组件规格与在库数量是否覆盖方案需求？",
+      "default_severity": "major",
+      "evidence_basis": "试剂耗材台账与采购货期记录",
+      "pass_condition": "点名耗材与关键配件均在库可用且规格、数量满足本次批次消耗。",
+      "block_condition": "核心耗材/膜组件停产缺货且无替代型号，或规格与方法不兼容。",
+      "decision_guide": "在库充足判 satisfied；需采购/外协判 conditionally_satisfied；停产不可得判 conflict；缺台账或未匹配判 not_reported。"
+    },
+    {
+      "axis_id": "CHK-05",
+      "category": "sample_capacity",
+      "category_zh": "样本来源与容量核算",
+      "prompt_question": "由明示样本数×组数×重复数算得的需求量是否不超过在库可用样本，且保存条件明确？",
+      "default_severity": "major",
+      "evidence_basis": "样本台账、入组计划与伦理范围",
+      "pass_condition": "仅基于原文明示数字核算的需求总量 <= 可得库存量，且来源与保存条件清晰。",
+      "block_condition": "样本缺口超过 50%（升格 blocker），或所有候选方案均超出在库样本总量。",
+      "decision_guide": "库存 >= 需求判 satisfied；库存不足判 conflict（缺口 >50% 升为 blocker）；数字或库存缺失判 not_reported。"
+    },
+    {
+      "axis_id": "CHK-06",
+      "category": "time_and_cost",
+      "category_zh": "排期工时与前瞻经费",
+      "prompt_question": "分相步骤时长（含四阶段 SOP 墙钟或费率机时）、预约窗口数与精确 Decimal 经费是否在限额内？",
+      "default_severity": "major",
+      "evidence_basis": "SOP 排期步骤与前瞻费率预约合同",
+      "pass_condition": "分相工时合计与声明总时长一致且 <= 时间窗/单班上限，预约窗数 <= 上限，Decimal 总费用 <= 预算上限。",
+      "block_condition": "总工时、预约窗口或总费用超硬上限，或分项合计与声明总额存在算术矛盾。",
+      "decision_guide": "全部在限额内且算术自洽判 satisfied；超限或加总冲突判 conflict；缺时间窗/时长或预算限额判 not_reported/missing。"
+    },
+    {
+      "axis_id": "CHK-07",
+      "category": "ethics_and_safety",
+      "category_zh": "伦理与安全合规",
+      "prompt_question": "涉及人体样本、实验动物、危险化学品、承压/高压气体或个人数据时，审批层级与批件状态是否完备？",
+      "default_severity": "blocker",
+      "evidence_basis": "IRB / IACUC / EHS 伦理安全制度与备案条款",
+      "pass_condition": "无受控触发项（经否定过滤核实），或已持有覆盖本方案的有效批件/备案编号。",
+      "block_condition": "伦理或安全审批被驳回，或检出受控触发项却完全未声明审批与防护状态。",
+      "decision_guide": "已获批并附编号或无触发项判 satisfied；审批中判 conditionally_satisfied；未声明判 not_reported；被拒判 conflict（blocker）。"
+    },
+    {
+      "axis_id": "CHK-08",
+      "category": "parameter_ranges",
+      "category_zh": "有限参数域与耦合边界",
+      "prompt_question": "全部工艺/仪器参数经量纲归一后是否落在有限参数域、步长网格、硬件/材料/安全上下限及耦合互斥约束内？",
+      "default_severity": "major",
+      "evidence_basis": "有限参数域定义、设备手册与 SOP 硬边界条款",
+      "pass_condition": "所有设定参数单位可换算，满足闭区间、步长网格、软硬上下限及全部多参数耦合/互斥式。",
+      "block_condition": "参数越过安全/硬件/材料硬边界、偏离离散步长网格、触发耦合互斥，或物理量纲无法换算。",
+      "decision_guide": "越界/耦合违规/量纲冲突判 conflict；恰贴安全上限临界判 conditionally_satisfied；缺参数域判 not_reported；全无参数判 missing。"
+    },
+    {
+      "axis_id": "CHK-09",
+      "category": "risks_and_fallbacks",
+      "category_zh": "风险识别与异常降级",
+      "prompt_question": "是否识别关键故障、污染、漂移、批次差异或货期延误风险，并绑定量化降级阈值与转人工停机节点？",
+      "default_severity": "major",
+      "evidence_basis": "异常应急预案与风险管理 SOP",
+      "pass_condition": "同时列出典型运行风险与可执行降级参数、替代资源路径及人工接管停机阈值。",
+      "block_condition": "既未识别风险亦无异常止损或转人工恢复路径。",
+      "decision_guide": "风险与降级/转人工路径齐备判 satisfied；仅列风险缺处置判 conditionally_satisfied；均无判 missing。"
+    }
+  ]
+}

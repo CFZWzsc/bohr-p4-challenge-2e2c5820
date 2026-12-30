@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Thin CLI entrypoint for the Seven-Axis Experimental Feasibility Auditor."""
+"""Thin CLI entrypoint for the Seven-Axis Nine-Checkpoint Experimental Feasibility Auditor."""
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -15,11 +16,18 @@ PKG_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from feasibility_gate_lab.intake_parser import CaseIntakeEngine, write_numbered_source_dump
+from feasibility_gate_lab.intake_parser import (
+    CaseIntakeEngine,
+    discover_runtime_case_targets,
+    write_numbered_source_dump,
+)
 from feasibility_gate_lab.lossless_packager import (
+    HARD_RESULT_BYTE_BUDGET,
     audit_existing_outputs,
     build_canonical_deliverables,
+    compact_losslessly,
     detect_contract_deliverables,
+    json_compact_bytes,
 )
 from feasibility_gate_lab.schedule_resource_solver import ScheduleResourceSolver
 from feasibility_gate_lab.selftest_runner import run_adversarial_selftest
@@ -43,6 +51,11 @@ def _emit_compact(payload: dict[str, Any]) -> None:
     sys.stdout.write(raw + "\n")
 
 
+def _safe_slug(name: str, fallback_idx: int) -> str:
+    cleaned = re.sub(r"[^0-9A-Za-z._-]+", "_", str(name or "")).strip("._-")
+    return cleaned or f"case_{fallback_idx + 1}"
+
+
 def _resolve_paths(args: argparse.Namespace) -> tuple[Path, Path, Path, Path | None]:
     in_raw = args.case or args.input or "/input"
     in_path = Path(in_raw)
@@ -59,7 +72,7 @@ def _resolve_paths(args: argparse.Namespace) -> tuple[Path, Path, Path, Path | N
 
 
 def _run_intake(in_path: Path, work_dir: Path) -> dict[str, Any]:
-    engine = CaseIntakeEngine()
+    engine = CaseIntakeEngine(pkg_root=PKG_ROOT)
     bundle = engine.ingest(in_path)
     solver = ScheduleResourceSolver()
     solved = solver.solve(bundle)
@@ -97,7 +110,7 @@ def _run_intake(in_path: Path, work_dir: Path) -> dict[str, Any]:
 
 
 def _run_audit(in_path: Path, out_dir: Path, work_dir: Path, autofix: bool) -> dict[str, Any]:
-    engine = CaseIntakeEngine()
+    engine = CaseIntakeEngine(pkg_root=PKG_ROOT)
     bundle = engine.ingest(in_path)
     solver = ScheduleResourceSolver()
     solved = solver.solve(bundle)
@@ -112,6 +125,7 @@ def _run_audit(in_path: Path, out_dir: Path, work_dir: Path, autofix: bool) -> d
         "result_bytes": res.result_bytes,
         "missing_contract_keys": res.contract_missing_keys,
         "quotes": f"{res.quotes_verified}/{res.quotes_checked}",
+        "verification_passed": res.verification_passed,
         "blocker_synced": res.blocker_sync.get("synchronized"),
         "honesty_ok": res.prospective_honesty.get("passed"),
         "sampl_violations": res.sampl_violations,
@@ -120,11 +134,16 @@ def _run_audit(in_path: Path, out_dir: Path, work_dir: Path, autofix: bool) -> d
 
 
 def _run_oneshot(in_path: Path, out_dir: Path, work_dir: Path, result_override: Path | None) -> dict[str, Any]:
-    engine = CaseIntakeEngine()
-    bundle = engine.ingest(in_path)
+    engine = CaseIntakeEngine(pkg_root=PKG_ROOT)
     solver = ScheduleResourceSolver()
-    solved = solver.solve(bundle)
     auditor = SevenAxisAuditor()
+
+    targets = discover_runtime_case_targets(in_path, skill_root=PKG_ROOT)
+    primary_target = targets[0] if targets else {"dir": in_path, "case_file": None, "label": "input"}
+    primary_input = primary_target["case_file"] if primary_target.get("case_file") is not None else primary_target["dir"]
+
+    bundle = engine.ingest(primary_input)
+    solved = solver.solve(bundle)
     audit_rep = auditor.audit(bundle, solved)
 
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -132,7 +151,53 @@ def _run_oneshot(in_path: Path, out_dir: Path, work_dir: Path, result_override: 
     rep_name, mat_name, path_delivs = detect_contract_deliverables(bundle.output_contract)
     deliv_map = {"report": rep_name, "matrix": mat_name, **path_delivs}
     render_feasibility_brief(bundle, solved, audit_rep, work_dir, deliverable_files=deliv_map)
-    _, pkg_res = build_canonical_deliverables(bundle, solved, audit_rep, out_dir, work_dir, result_file_override=result_override)
+    primary_payload, pkg_res = build_canonical_deliverables(
+        bundle, solved, audit_rep, out_dir, work_dir, result_file_override=result_override
+    )
+
+    # Multi-case handling when runtime exposes environment/cases/<CASE>/input.json siblings
+    if len(targets) > 1:
+        cases_root = out_dir / "cases"
+        cases_root.mkdir(parents=True, exist_ok=True)
+        mc_rows: list[dict[str, Any]] = [
+            {
+                "case_id": bundle.case_id,
+                "status": pkg_res.status,
+                "overall_verdict": audit_rep.overall_verdict,
+                "result_file": "result.json",
+            }
+        ]
+        used_slugs: set[str] = set()
+        for idx, tgt in enumerate(targets[1:], start=1):
+            sib_in = tgt["case_file"] if tgt.get("case_file") is not None else tgt["dir"]
+            sb = engine.ingest(sib_in)
+            ss = solver.solve(sb)
+            sa = auditor.audit(sb, ss)
+            slug = _safe_slug(sb.case_id, idx)
+            if slug in used_slugs:
+                slug = f"{slug}_{idx}"
+            used_slugs.add(slug)
+            sib_out_dir = cases_root / slug
+            sib_json = cases_root / f"{slug}.json"
+            _, s_res = build_canonical_deliverables(
+                sb, ss, sa, sib_out_dir, work_dir / slug, result_file_override=sib_json
+            )
+            mc_rows.append(
+                {
+                    "case_id": sb.case_id,
+                    "status": s_res.status,
+                    "overall_verdict": sa.overall_verdict,
+                    "result_file": f"cases/{slug}.json",
+                }
+            )
+        primary_payload["multi_case"] = {"cases_reviewed": len(mc_rows), "cases": mc_rows}
+        compacted_mc, comp_mc_rep = compact_losslessly(
+            primary_payload, bundle.output_contract, work_dir=work_dir, byte_budget=HARD_RESULT_BYTE_BUDGET
+        )
+        target_json = result_override if result_override is not None else (out_dir / "result.json")
+        target_json.write_bytes(json_compact_bytes(compacted_mc) + b"\n")
+        pkg_res.result_bytes = comp_mc_rep.final_bytes
+
     return {
         "ok": pkg_res.ok,
         "mode": "oneshot",
@@ -143,12 +208,35 @@ def _run_oneshot(in_path: Path, out_dir: Path, work_dir: Path, result_override: 
         "result_bytes": pkg_res.result_bytes,
         "deliverables": deliv_map,
         "quotes": f"{pkg_res.quotes_verified}/{pkg_res.quotes_checked}",
+        "verification_passed": pkg_res.verification_passed,
+        "cases": len(targets),
         "issues": pkg_res.issues[:6],
     }
 
 
+def _write_emergency_fallback(out_dir: Path, result_override: Path | None, reason: str) -> None:
+    target = result_override if result_override is not None else (out_dir / "result.json")
+    fallback = {
+        "case_id": "",
+        "status": "input_error",
+        "case_status": "input_error",
+        "status_reason": reason,
+        "conclusion": "信息不足",
+        "summary": "入口发生不可恢复异常，已按降级口径写盘且未编造任何参数。",
+        "evidence": [],
+        "uncertainty": [{"type": "runtime_error", "detail": reason}],
+        "verification": [{"check": "fallback_written", "passed": True, "detail": reason}],
+        "verification_passed": False,
+    }
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(json_compact_bytes(fallback) + b"\n")
+    except OSError:
+        pass
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Seven-Axis Experimental Feasibility Gate CLI")
+    ap = argparse.ArgumentParser(description="Seven-Axis Nine-Checkpoint Experimental Feasibility Gate CLI")
     ap.add_argument("command", nargs="?", choices=("intake", "audit", "oneshot"), default="oneshot")
     ap.add_argument("--input", default=None, help="Input directory containing case.json and source materials")
     ap.add_argument("--case", default=None, help="Explicit path to case.json or case directory")
@@ -168,17 +256,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report.get("selftest_ok") else 1
 
     in_path, out_dir, work_dir, result_override = _resolve_paths(args)
-    if args.command == "intake":
-        summary = _run_intake(in_path, work_dir)
+    try:
+        if args.command == "intake":
+            summary = _run_intake(in_path, work_dir)
+            _emit_compact(summary)
+            return 0
+        if args.command == "audit":
+            summary = _run_audit(in_path, out_dir, work_dir, autofix=args.autofix)
+            _emit_compact(summary)
+            return 0
+        summary = _run_oneshot(in_path, out_dir, work_dir, result_override)
         _emit_compact(summary)
         return 0
-    if args.command == "audit":
-        summary = _run_audit(in_path, out_dir, work_dir, autofix=args.autofix)
-        _emit_compact(summary)
+    except Exception as exc:  # noqa: BLE001
+        reason = f"cli_fallback:{type(exc).__name__}:{exc}"
+        _write_emergency_fallback(out_dir, result_override, reason)
+        _emit_compact({"ok": False, "mode": args.command, "status": "input_error", "error": reason[:200]})
         return 0
-    summary = _run_oneshot(in_path, out_dir, work_dir, result_override)
-    _emit_compact(summary)
-    return 0
 
 
 if __name__ == "__main__":

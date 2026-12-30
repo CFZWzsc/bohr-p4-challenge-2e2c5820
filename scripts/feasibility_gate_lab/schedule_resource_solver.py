@@ -1,4 +1,4 @@
-"""Exact Decimal solver for 4-stage SOP schedules, costs, 4-state resources, domains, and version diffs."""
+"""Exact Decimal solver for 4-stage SOP schedules, step-level phases, costs, 5-state resources, domains, and version diffs."""
 from __future__ import annotations
 
 import ast
@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from enum import Enum
 from typing import Any
 
-from .intake_parser import CandidatePlan, InventoryEntry, ParsedBundle
+from .intake_parser import CandidatePlan, InventoryEntry, ParsedBundle, normalize_param_token
 
 
 class ResourceState(str, Enum):
@@ -21,10 +21,29 @@ class ResourceState(str, Enum):
 
 
 STATUS_LEXICON: tuple[tuple[ResourceState, tuple[str, ...]], ...] = (
-    (ResourceState.UNAVAILABLE, ("不具备", "缺失", "停机", "报废", "无此设备", "待校准", "维护中", "unavailable", "broken", "decommissioned", "missing", "out_of_service", "awaiting_calibration", "uncalibrated", "under_maintenance", "offline")),
-    (ResourceState.PROCUREMENT_REQUIRED, ("需采购", "待采购", "订购", "缺货", "采购", "procurement_required", "to_order", "backorder", "purchase")),
-    (ResourceState.OUTSOURCEABLE, ("可外协", "外协", "外送", "共享平台", "outsourceable", "outsource", "core_facility", "external")),
-    (ResourceState.AVAILABLE, ("已具备", "在库", "可用", "现成", "就绪", "available", "in_stock", "ready", "operational")),
+    (
+        ResourceState.UNAVAILABLE,
+        (
+            "不具备", "不可用", "缺失", "停机", "报废", "无此设备", "待校准", "维护中", "无货", "缺货",
+            "unavailable", "not available", "broken", "decommissioned", "missing", "out_of_service",
+            "out of stock", "awaiting_calibration", "uncalibrated", "under_maintenance", "offline",
+        ),
+    ),
+    (
+        ResourceState.PROCUREMENT_REQUIRED,
+        (
+            "需采购", "待采购", "订购", "采购", "procurement_required", "needs_procurement",
+            "to_order", "backorder", "purchase", "procure", "order",
+        ),
+    ),
+    (
+        ResourceState.OUTSOURCEABLE,
+        ("可外协", "外协", "外送", "共享平台", "outsourceable", "outsource", "core_facility", "external", "vendor"),
+    ),
+    (
+        ResourceState.AVAILABLE,
+        ("已具备", "在库", "可用", "现成", "就绪", "有库存", "available", "in_stock", "in stock", "owned", "ready", "operational"),
+    ),
 )
 STATE_SEVERITY: dict[ResourceState, int] = {
     ResourceState.AVAILABLE: 0,
@@ -37,13 +56,17 @@ STATE_SEVERITY: dict[ResourceState, int] = {
 UNIT_GROUPS: dict[str, tuple[str, Decimal]] = {
     "s": ("time", Decimal("1")),
     "sec": ("time", Decimal("1")),
+    "秒": ("time", Decimal("1")),
     "min": ("time", Decimal("60")),
+    "分钟": ("time", Decimal("60")),
     "h": ("time", Decimal("3600")),
     "hr": ("time", Decimal("3600")),
+    "hrs": ("time", Decimal("3600")),
     "hours": ("time", Decimal("3600")),
     "小时": ("time", Decimal("3600")),
-    "分钟": ("time", Decimal("60")),
     "d": ("time", Decimal("86400")),
+    "day": ("time", Decimal("86400")),
+    "days": ("time", Decimal("86400")),
     "天": ("time", Decimal("86400")),
     "pa": ("pressure", Decimal("1")),
     "mbar": ("pressure", Decimal("100")),
@@ -59,12 +82,14 @@ UNIT_GROUPS: dict[str, tuple[str, Decimal]] = {
     "ng": ("mass", Decimal("0.000000001")),
     "ug": ("mass", Decimal("0.000001")),
     "µg": ("mass", Decimal("0.000001")),
+    "μg": ("mass", Decimal("0.000001")),
     "mg": ("mass", Decimal("0.001")),
     "g": ("mass", Decimal("1")),
     "kg": ("mass", Decimal("1000")),
     "nm": ("length", Decimal("0.000000001")),
     "um": ("length", Decimal("0.000001")),
     "µm": ("length", Decimal("0.000001")),
+    "μm": ("length", Decimal("0.000001")),
     "mm": ("length", Decimal("0.001")),
     "cm": ("length", Decimal("0.01")),
     "m": ("length", Decimal("1")),
@@ -72,10 +97,32 @@ UNIT_GROUPS: dict[str, tuple[str, Decimal]] = {
     "m/s": ("velocity", Decimal("1")),
     "ul/min": ("flow", Decimal("0.001")),
     "µl/min": ("flow", Decimal("0.001")),
+    "μl/min": ("flow", Decimal("0.001")),
     "ml/min": ("flow", Decimal("1")),
+    "ml·min-1": ("flow", Decimal("1")),
+    "mlmin-1": ("flow", Decimal("1")),
     "l/h": ("flow", Decimal("16.6666667")),
     "mg/ml": ("conc", Decimal("1")),
     "g/l": ("conc", Decimal("1")),
+    "umol/l": ("molarity", Decimal("0.000001")),
+    "mmol/l": ("molarity", Decimal("0.001")),
+    "mol/l": ("molarity", Decimal("1")),
+    "uj": ("energy", Decimal("0.000001")),
+    "µj": ("energy", Decimal("0.000001")),
+    "mj": ("energy", Decimal("0.001")),
+    "j": ("energy", Decimal("1")),
+    "kj": ("energy", Decimal("1000")),
+    "uw": ("power", Decimal("0.000001")),
+    "µw": ("power", Decimal("0.000001")),
+    "mw": ("power", Decimal("0.001")),
+    "w": ("power", Decimal("1")),
+    "kw": ("power", Decimal("1000")),
+    "ma/cm2": ("current_density", Decimal("0.001")),
+    "a/cm2": ("current_density", Decimal("1")),
+    "mv": ("voltage", Decimal("0.001")),
+    "v": ("voltage", Decimal("1")),
+    "ma": ("current", Decimal("0.001")),
+    "a": ("current", Decimal("1")),
     "%": ("percent", Decimal("1")),
     "rpm": ("rot", Decimal("1")),
 }
@@ -125,7 +172,7 @@ class UnitConverter:
 
     @staticmethod
     def _clean(unit: str) -> str:
-        return unit.strip().lower().replace(" ", "")
+        return unit.strip().lower().replace(" ", "").rstrip(".")
 
     @classmethod
     def convert(cls, value: Decimal, src_unit: str, dst_unit: str) -> tuple[Decimal | None, str]:
@@ -218,7 +265,11 @@ class ScheduleAssessment:
     max_booking_windows: int | None
     hours_formula: str = ""
     windows_formula: str = ""
+    time_status: str = "ok"
+    phase_breakdown: dict[str, str] = field(default_factory=dict)
+    step_components: list[dict[str, Any]] = field(default_factory=list)
     blockers: list[dict[str, Any]] = field(default_factory=list)
+    major_issues: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -247,6 +298,7 @@ class ParameterCheckItem:
     locator: str
     quote: str
     detail: str
+    domain_locator: str = ""
 
 
 @dataclass
@@ -279,6 +331,7 @@ class PlanSolveResult:
     score_tuple: tuple[int, int, int, int, float]
     coupling_witnesses: list[str] = field(default_factory=list)
     remediation_thresholds: str = ""
+    is_single_protocol_fallback: bool = False
 
 
 @dataclass
@@ -298,27 +351,28 @@ class ScheduleResourceSolver:
     """Runs deterministic Decimal schedule, budget, domain, resource, and pairwise version calculations."""
 
     def solve(self, bundle: ParsedBundle) -> SolverOutput:
-        inv_summary = self._classify_inventory(bundle.inventory)
+        inv_summary = self._classify_inventory(bundle.inventory, bundle.unmatched_models)
         sop_stage_defaults = self._extract_sop_default_stages(bundle)
         comp_tier_label, comp_approval_id = self._infer_active_compliance(bundle)
+        is_multi_version = len(bundle.candidate_plans) >= 2
 
-        # Check whether any plan or SOP specifies both negative & positive controls
         any_plan_has_pos = any(
             any(tok in str(p.controls).lower() for tok in ("阳性", "参比", "标准", "标定", "positive", "reference", "sham"))
             for p in bundle.candidate_plans
         )
         results: list[PlanSolveResult] = []
         for plan in bundle.candidate_plans:
-            sched = self._solve_schedule(plan, bundle.pricing_contract, sop_stage_defaults)
+            sched = self._solve_schedule(plan, bundle.pricing_contract, sop_stage_defaults, is_multi_version)
             budget = self._solve_budget(plan, bundle.pricing_contract, sched)
-            param_checks = self._solve_parameters(plan, bundle)
+            param_checks = self._solve_parameters(plan, bundle, is_multi_version)
             res_matches = self._solve_resources(plan, bundle.inventory)
-            sample_chk = self._solve_samples(plan, bundle.inventory)
+            sample_chk = self._solve_samples(plan, bundle.inventory, bundle.case_payload)
 
             hard_blockers: list[dict[str, Any]] = []
             cond_gates: list[dict[str, Any]] = []
 
             hard_blockers.extend(sched.blockers)
+            cond_gates.extend(sched.major_issues)
             hard_blockers.extend(budget.blockers)
             for pc in param_checks:
                 if pc.status == "violated" and pc.severity == "blocker":
@@ -340,7 +394,7 @@ class ScheduleResourceSolver:
                             "detail": pc.detail,
                             "locator": pc.locator,
                             "quote": pc.quote,
-                            "required_condition": f"按允许域（{pc.domain_rule}）核验或修订 {pc.param}。",
+                            "required_condition": f"将 {pc.param} 调整至允许域（{pc.domain_rule}）内或提供耐受依据。",
                         }
                     )
 
@@ -396,22 +450,33 @@ class ScheduleResourceSolver:
                     }
                 )
             elif sample_chk.get("status") == "deficit":
-                hard_blockers.append(
-                    {
-                        "category": "equipment_and_materials",
-                        "code": "SAMPLE_DEFICIT",
-                        "detail": sample_chk["detail"],
-                        "locator": sample_chk["locator"],
-                        "quote": sample_chk["quote"],
-                        "required_condition": "补充合格样本库存或将样本量压降至在库上限以内。",
-                    }
-                )
+                if is_multi_version:
+                    hard_blockers.append(
+                        {
+                            "category": "equipment_and_materials",
+                            "code": "SAMPLE_DEFICIT",
+                            "detail": sample_chk["detail"],
+                            "locator": sample_chk["locator"],
+                            "quote": sample_chk["quote"],
+                            "required_condition": "补充合格样本库存或将样本量压降至在库上限以内。",
+                        }
+                    )
+                else:
+                    cond_gates.append(
+                        {
+                            "category": "equipment_and_materials",
+                            "code": "SAMPLE_DEFICIT_MAJOR",
+                            "detail": sample_chk["detail"],
+                            "locator": sample_chk["locator"],
+                            "quote": sample_chk["quote"],
+                            "required_condition": f"补充至少 {sample_chk.get('shortfall', '')} 份样本，或下调组数/重复数并复核功效。",
+                        }
+                    )
 
-            # Per-candidate control completeness check
             if plan.controls:
                 ctrl_blob = str(plan.controls).lower()
                 p_has_neg = any(tok in ctrl_blob for tok in ("空白", "阴性", "基线", "blank", "negative", "vehicle", "water"))
-                p_has_pos = any(tok in ctrl_blob for tok in ("阳性", "参比", "标准", "标定", "positive", "reference", "sham"))
+                p_has_pos = any(tok in ctrl_blob for tok in ("阳性", "参比", "标准", "标定", "positive", "reference", "sham", "duplicate", "center-point"))
                 if any_plan_has_pos and not p_has_pos:
                     cond_gates.append(
                         {
@@ -435,8 +500,18 @@ class ScheduleResourceSolver:
                         }
                     )
 
-            # Check plan-level ethics/safety triggers with dynamic tier wording (zero bogus IRB/IACUC mention)
-            eth_status = str(plan.ethics_safety.get("status") or bundle.case_payload.get("ethics", {}).get("status") or "").lower()
+            eth_blk = bundle.case_payload.get("ethics") if isinstance(bundle.case_payload.get("ethics"), dict) else {}
+            saf_blk = bundle.case_payload.get("safety") if isinstance(bundle.case_payload.get("safety"), dict) else {}
+            plan_eth_raw = str(plan.ethics_safety.get("status") or "").strip()
+            eth_raw = str(eth_blk.get("status") or "").strip()
+            saf_raw = str(saf_blk.get("status") or "").strip()
+            exempt_re = re.compile(r"(?:无需审批|无需|免审|不涉及|exempt|not[_\s]?applicable|n/a|none)", re.IGNORECASE)
+            if plan_eth_raw:
+                eth_status = plan_eth_raw.lower()
+            elif eth_raw and not exempt_re.search(eth_raw):
+                eth_status = eth_raw.lower()
+            else:
+                eth_status = (saf_raw or eth_raw).lower()
             if any(tok in eth_status for tok in ("reject", "denied", "被拒", "否决")):
                 hard_blockers.append(
                     {
@@ -468,7 +543,6 @@ class ScheduleResourceSolver:
             else:
                 verdict, verdict_zh = "feasible", "可行"
 
-            # Attach extra procurement unit costs (if any) without altering rate-card budget total
             extra_proc = Decimal("0")
             extra_proc_names: list[str] = []
             for rm in res_matches:
@@ -512,6 +586,7 @@ class ScheduleResourceSolver:
                     score_tuple=score_tuple,
                     coupling_witnesses=coup_witnesses,
                     remediation_thresholds=rem_thresh,
+                    is_single_protocol_fallback=plan.is_single_protocol_fallback,
                 )
             )
 
@@ -529,11 +604,10 @@ class ScheduleResourceSolver:
 
     @staticmethod
     def _infer_active_compliance(bundle: ParsedBundle) -> tuple[str, str]:
-        """Determines active compliance tier label strictly from non-negated clauses (never citing IRB/IACUC unless triggered)."""
         neg_re = re.compile(r"(?:不涉及|无需|无须|不含|非动物|exempt|no\s+human|no\s+animal|not\s+involve)", re.IGNORECASE)
         irb_re = re.compile(r"(?:人体|受试者|临床样本|外周血|患者|\bhuman\s+subjects?\b|\bclinical\s+trial\b|\birb\b)", re.IGNORECASE)
         iacuc_re = re.compile(r"(?:小鼠|大鼠|动物实验|实验动物|\bmouse\b|\bmice\b|\brats?\b|\biacuc\b|\bin\s+vivo\b)", re.IGNORECASE)
-        ehs_re = re.compile(r"(?:强酸|强碱|气瓶|钢瓶|尾气|危废|危险|有毒|易燃|承压|生物安全|\behs\b|\bnaoh\b|\bhno3\b|\bcorrosive\b)", re.IGNORECASE)
+        ehs_re = re.compile(r"(?:强酸|强碱|气瓶|钢瓶|尾气|危废|危险|有毒|易燃|承压|激光|乙腈|生物安全|\behs\b|\bnaoh\b|\bhno3\b|\bcorrosive\b|\blaser\b|\bcryogen)", re.IGNORECASE)
 
         prose = "\n".join(sl.text for d in bundle.documents if d.readable for sl in d.lines)
         eth_blk = bundle.case_payload.get("ethics") if isinstance(bundle.case_payload.get("ethics"), dict) else {}
@@ -556,18 +630,24 @@ class ScheduleResourceSolver:
         return label, approval_id
 
     @staticmethod
-    def classify_resource_state(raw_status: str) -> ResourceState:
+    def classify_resource_state(raw_status: str, quantity_str: str = "", lead_time_str: str = "") -> ResourceState:
         low = raw_status.strip().lower()
         for state, tokens in STATUS_LEXICON:
             if any(tok in low for tok in tokens):
                 return state
+        qty = to_decimal(quantity_str)
+        if qty is not None and qty > 0:
+            return ResourceState.AVAILABLE
+        lt = to_decimal(lead_time_str)
+        if lt is not None and lt > 0:
+            return ResourceState.PROCUREMENT_REQUIRED
         return ResourceState.NOT_REPORTED
 
-    def _classify_inventory(self, entries: list[InventoryEntry]) -> dict[str, Any]:
+    def _classify_inventory(self, entries: list[InventoryEntry], unmatched_models: list[Any] | None = None) -> dict[str, Any]:
         counts = {s.value: 0 for s in ResourceState}
         rows: list[dict[str, Any]] = []
         for ent in entries:
-            st = self.classify_resource_state(ent.raw_status)
+            st = self.classify_resource_state(ent.raw_status, ent.quantity, ent.lead_time_days)
             counts[st.value] += 1
             rows.append(
                 {
@@ -585,11 +665,11 @@ class ScheduleResourceSolver:
                     "quote": ent.quote,
                 }
             )
-        return {"total_items": len(rows), "state_counts": counts, "items": rows}
+        unmatched_list = [asdict(u) for u in (unmatched_models or [])]
+        return {"total_items": len(rows), "state_counts": counts, "items": rows, "unmatched_mentions": unmatched_list}
 
     @staticmethod
     def _extract_sop_stage_breakdown(bundle: ParsedBundle) -> dict[str, Any]:
-        """Extracts explicit 4-stage SOP wall-clock phase lines (e.g. 阶段 A/B/C/D or 阶段 1/2/3/4) for reporting."""
         phase_line_re = re.compile(r"(?:阶段\s*[A-D1-4一二三四]|stage\s*[1-4A-D])", re.IGNORECASE)
         dur_re = re.compile(r"(\d+(?:\.\d+)?)\s*(h|hr|hours|小时|min|分钟)", re.IGNORECASE)
         phases: list[dict[str, str]] = []
@@ -625,7 +705,6 @@ class ScheduleResourceSolver:
                 d = to_decimal(v)
                 if d is not None:
                     defaults[k] = d
-        # Verbatim SOP stage fallback parsing (e.g. "准备 1.5 h", "清洗/冷却 2.0 h", "质控/周转 1.0 h")
         stage_regexes = {
             "setup": re.compile(r"(?:准备|预热|开机校准|平衡|setup|warm[- ]?up)[^0-9\n]{0,20}(\d+(?:\.\d+)?)\s*(h|hr|hours|小时|min|分钟)", re.IGNORECASE),
             "teardown": re.compile(r"(?:冷却|降温|清洗|CIP|复位|拆机|cooldown|cleanup|teardown)[^0-9\n]{0,20}(\d+(?:\.\d+)?)\s*(h|hr|hours|小时|min|分钟)", re.IGNORECASE),
@@ -647,98 +726,132 @@ class ScheduleResourceSolver:
         return defaults
 
     def _solve_schedule(
-        self, plan: CandidatePlan, pricing: dict[str, Any], sop_defaults: dict[str, Decimal]
+        self, plan: CandidatePlan, pricing: dict[str, Any], sop_defaults: dict[str, Decimal], is_multi_version: bool
     ) -> ScheduleAssessment:
-        has_explicit_stages = bool(plan.stage_hours) or bool(pricing.get("sop_stage_defaults"))
-        sc_for_rate = to_decimal(plan.sample_count)
-        hps = to_decimal(pricing.get("hours_per_sample"))
-        rate_card_mode = (not has_explicit_stages) and (sc_for_rate is not None) and (hps is not None)
-
-        if rate_card_mode:
-            s_setup = to_decimal(pricing.get("fixed_setup_hours")) or Decimal("0")
-            s_active = sc_for_rate * hps
-            s_teardown = Decimal("0")
-            s_qc = Decimal("0")
-        else:
-            s_setup = to_decimal(plan.stage_hours.get("setup"))
-            if s_setup is None:
-                s_setup = sop_defaults.get("setup") or to_decimal(pricing.get("fixed_setup_hours")) or Decimal("0")
-
-            s_active = to_decimal(plan.stage_hours.get("active"))
-            if s_active is None:
-                s_active = (sc_for_rate * hps) if (sc_for_rate is not None and hps is not None) else Decimal("0")
-
-            s_teardown = to_decimal(plan.stage_hours.get("teardown"))
-            if s_teardown is None:
-                s_teardown = sop_defaults.get("teardown") or Decimal("0")
-
-            s_qc = to_decimal(plan.stage_hours.get("qc_turnaround"))
-            if s_qc is None:
-                s_qc = sop_defaults.get("qc_turnaround") or Decimal("0")
-
-        total = s_setup + s_active + s_teardown + s_qc
         ceiling = None
-        for ck in ("shift_booking_ceiling_hours", "schedule_limit_hours", "time_window_h", "max_booking_hours"):
+        for ck in ("shift_booking_ceiling_hours", "schedule_limit_hours", "time_window_h", "time_budget_h", "max_hours", "deadline_h", "window_hours", "schedule_window_h", "max_booking_hours"):
             if ck in pricing and pricing[ck] is not None:
                 ceiling = to_decimal(pricing[ck])
                 if ceiling is not None:
                     break
 
+        # Single-protocol step-level duration breakdown mode
+        phase_map: dict[str, Decimal] = {}
+        step_comps: list[dict[str, Any]] = []
+        if plan.is_single_protocol_fallback and plan.time_steps:
+            step_total = Decimal("0")
+            for st in plan.time_steps:
+                d_h = to_decimal(st.hours) or Decimal("0")
+                step_total += d_h
+                phase_map[st.phase] = phase_map.get(st.phase, Decimal("0")) + d_h
+                step_comps.append({"phase": st.phase, "label": st.label, "hours": fmt_dec(d_h), "locator": st.locator, "quote": st.quote})
+            s_setup = to_decimal(plan.stage_hours.get("setup")) or Decimal("0")
+            s_active = to_decimal(plan.stage_hours.get("active")) or Decimal("0")
+            s_teardown = to_decimal(plan.stage_hours.get("teardown")) or Decimal("0")
+            s_qc = to_decimal(plan.stage_hours.get("qc_turnaround")) or Decimal("0")
+            total = step_total
+            hours_formula = " + ".join(c["hours"] for c in step_comps) + f" = {fmt_dec(total)} h"
+            formula = hours_formula
+        else:
+            has_explicit_stages = bool(plan.stage_hours) or bool(pricing.get("sop_stage_defaults"))
+            sc_for_rate = to_decimal(plan.sample_count)
+            hps = to_decimal(pricing.get("hours_per_sample"))
+            rate_card_mode = (not has_explicit_stages) and (sc_for_rate is not None) and (hps is not None)
+
+            if rate_card_mode:
+                s_setup = to_decimal(pricing.get("fixed_setup_hours")) or Decimal("0")
+                s_active = sc_for_rate * hps
+                s_teardown = Decimal("0")
+                s_qc = Decimal("0")
+            else:
+                s_setup = to_decimal(plan.stage_hours.get("setup"))
+                if s_setup is None:
+                    s_setup = sop_defaults.get("setup") or to_decimal(pricing.get("fixed_setup_hours")) or Decimal("0")
+
+                s_active = to_decimal(plan.stage_hours.get("active"))
+                if s_active is None:
+                    s_active = (sc_for_rate * hps) if (sc_for_rate is not None and hps is not None) else Decimal("0")
+
+                s_teardown = to_decimal(plan.stage_hours.get("teardown"))
+                if s_teardown is None:
+                    s_teardown = sop_defaults.get("teardown") or Decimal("0")
+
+                s_qc = to_decimal(plan.stage_hours.get("qc_turnaround"))
+                if s_qc is None:
+                    s_qc = sop_defaults.get("qc_turnaround") or Decimal("0")
+
+            total = s_setup + s_active + s_teardown + s_qc
+            if rate_card_mode:
+                hours_formula = (
+                    f"{fmt_dec(s_setup)}+{fmt_dec(sc_for_rate, 0)}*{fmt_dec(hps)}={fmt_dec(total)}h"
+                    if s_setup > 0
+                    else f"{fmt_dec(sc_for_rate, 0)}*{fmt_dec(hps)}={fmt_dec(total)}h"
+                )
+                formula = f"setup({fmt_dec(s_setup)}) + active({fmt_dec(sc_for_rate, 0)}*{fmt_dec(hps)}={fmt_dec(s_active)}) = {fmt_dec(total)} h"
+            else:
+                hours_formula = f"{fmt_dec(s_setup)}+{fmt_dec(s_active)}+{fmt_dec(s_teardown)}+{fmt_dec(s_qc)}={fmt_dec(total)}h"
+                formula = f"setup({fmt_dec(s_setup)}) + active({fmt_dec(s_active)}) + teardown({fmt_dec(s_teardown)}) + qc_turnaround({fmt_dec(s_qc)}) = {fmt_dec(total)} h"
+
         decl_total = to_decimal(plan.declared_total_hours)
         arith_ok = True
         blockers: list[dict[str, Any]] = []
-        if decl_total is not None and abs(decl_total - total) > Decimal("0.05"):
+        major_issues: list[dict[str, Any]] = []
+        tol = Decimal("0.1") if plan.is_single_protocol_fallback else Decimal("0.05")
+        if decl_total is not None and total > 0 and abs(decl_total - total) > tol:
             arith_ok = False
-            blockers.append(
-                {
-                    "category": "time_and_cost",
-                    "code": "SCHEDULE_ARITHMETIC_MISMATCH",
-                    "detail": f"Declared total hours {fmt_dec(decl_total)} h != 4-stage SOP sum {fmt_dec(total)} h.",
-                    "locator": plan.locator,
-                    "quote": plan.quote,
-                    "required_condition": f"Reconcile declared total hours with 4-stage sum ({fmt_dec(total)} h).",
-                }
-            )
+            issue_obj = {
+                "category": "time_and_cost",
+                "code": "SCHEDULE_ARITHMETIC_MISMATCH",
+                "detail": f"声明总时长 {fmt_dec(decl_total)} h 与分项合计 {fmt_dec(total)} h 不一致。",
+                "locator": plan.declared_hours_locator or plan.locator,
+                "quote": plan.quote,
+                "required_condition": f"统一分项时长与声明总时长（核算合计 {fmt_dec(total)} h）。",
+            }
+            if is_multi_version:
+                blockers.append(issue_obj)
+            else:
+                major_issues.append(issue_obj)
 
-        margin = (ceiling - total) if ceiling is not None else None
-        if rate_card_mode:
-            hours_formula = (
-                f"{fmt_dec(s_setup)}+{fmt_dec(sc_for_rate, 0)}*{fmt_dec(hps)}={fmt_dec(total)}h"
-                if s_setup > 0
-                else f"{fmt_dec(sc_for_rate, 0)}*{fmt_dec(hps)}={fmt_dec(total)}h"
-            )
-            formula = f"setup({fmt_dec(s_setup)}) + active({fmt_dec(sc_for_rate, 0)}*{fmt_dec(hps)}={fmt_dec(s_active)}) = {fmt_dec(total)} h"
+        effective_h = total if total > 0 else (decl_total if decl_total is not None else Decimal("0"))
+        if effective_h == 0:
+            time_status = "no_explicit_numbers"
+        elif ceiling is None:
+            time_status = "window_not_provided"
+        elif effective_h <= ceiling:
+            time_status = "within_window"
         else:
-            hours_formula = f"{fmt_dec(s_setup)}+{fmt_dec(s_active)}+{fmt_dec(s_teardown)}+{fmt_dec(s_qc)}={fmt_dec(total)}h"
-            formula = f"setup({fmt_dec(s_setup)}) + active({fmt_dec(s_active)}) + teardown({fmt_dec(s_teardown)}) + qc_turnaround({fmt_dec(s_qc)}) = {fmt_dec(total)} h"
+            time_status = "exceeds_window"
+
+        margin = (ceiling - effective_h) if (ceiling is not None and effective_h > 0) else None
         contract_avail_h = to_decimal(pricing.get("available_hours"))
-        if contract_avail_h is not None and contract_avail_h > 0 and total > contract_avail_h:
+        if contract_avail_h is not None and contract_avail_h > 0 and effective_h > contract_avail_h:
             blockers.append(
                 {
                     "category": "time_and_cost",
                     "code": "CONTRACT_AVAILABLE_HOURS_EXCEEDED",
-                    "detail": f"Planned machine time {fmt_dec(total)} h exceeds contract available_hours {fmt_dec(contract_avail_h)} h.",
+                    "detail": f"计划机时 {fmt_dec(effective_h)} h 超出合同可用机时上限 {fmt_dec(contract_avail_h)} h。",
                     "locator": plan.locator,
                     "quote": plan.quote,
-                    "required_condition": f"Reduce total machine hours to <= {fmt_dec(contract_avail_h)} h.",
+                    "required_condition": f"将总机时压缩至 <= {fmt_dec(contract_avail_h)} h。",
                 }
             )
-        if ceiling is not None:
+        if ceiling is not None and effective_h > 0:
             formula += f" vs ceiling {fmt_dec(ceiling)} h"
-            if total > ceiling:
-                overrun = total - ceiling
-                blockers.append(
-                    {
-                        "category": "time_and_cost",
-                        "code": "SOP_4STAGE_SCHEDULE_EXCEEDED",
-                        "detail": f"4-stage SOP wall-clock {fmt_dec(total)} h exceeds booking ceiling {fmt_dec(ceiling)} h by +{fmt_dec(overrun)} h ({formula}).",
-                        "locator": pricing.get("_ceiling_locator") or plan.locator,
-                        "quote": pricing.get("_ceiling_quote") or plan.quote,
-                        "required_condition": f"Reduce active run duration by at least {fmt_dec(overrun)} h or split across two validated booking shifts.",
-                    }
-                )
+            if effective_h > ceiling:
+                overrun = effective_h - ceiling
+                over_obj = {
+                    "category": "time_and_cost",
+                    "code": "SOP_4STAGE_SCHEDULE_EXCEEDED",
+                    "detail": f"计划总工时 {fmt_dec(effective_h)} h 超出排期上限 {fmt_dec(ceiling)} h（+{fmt_dec(overrun)} h；{formula}）。",
+                    "locator": pricing.get("_ceiling_locator") or plan.locator,
+                    "quote": pricing.get("_ceiling_quote") or plan.quote,
+                    "required_condition": f"压缩运行/等待步骤至少 {fmt_dec(overrun)} h，或拆分为多班次预约。",
+                }
+                if is_multi_version or (ceiling > 0 and effective_h > ceiling * Decimal("1.5")):
+                    blockers.append(over_obj)
+                else:
+                    major_issues.append(over_obj)
 
-        # Booking windows calculation
         spw = to_decimal(pricing.get("samples_per_window"))
         max_win = to_decimal(pricing.get("max_booking_windows"))
         sc = to_decimal(plan.sample_count)
@@ -750,10 +863,10 @@ class ScheduleResourceSolver:
                 {
                     "category": "time_and_cost",
                     "code": "BOOKING_WINDOWS_EXCEEDED",
-                    "detail": f"Required booking windows ceil({fmt_dec(sc, 0)}/{fmt_dec(spw, 0)}) = {windows} > max_booking_windows {max_win_int}.",
+                    "detail": f"所需预约窗口 ceil({fmt_dec(sc, 0)}/{fmt_dec(spw, 0)}) = {windows} > 上限 {max_win_int}。",
                     "locator": plan.locator,
                     "quote": plan.quote,
-                    "required_condition": f"Cap sample count at <= {int(max_win_int * spw)} or request additional booking slots.",
+                    "required_condition": f"将样本量控制在 <= {int(max_win_int * spw)} 或申请增配预约窗口。",
                 }
             )
 
@@ -762,17 +875,21 @@ class ScheduleResourceSolver:
             active_hours=fmt_dec(s_active),
             teardown_hours=fmt_dec(s_teardown),
             qc_turnaround_hours=fmt_dec(s_qc),
-            schedule_total_hours=fmt_dec(total),
+            schedule_total_hours=fmt_dec(effective_h),
             booking_ceiling_hours=fmt_dec(ceiling) if ceiling is not None else None,
             margin_hours=fmt_dec(margin) if margin is not None else None,
-            formula=formula,
+            formula=formula if effective_h > 0 else "not_reported",
             declared_total_hours=fmt_dec(decl_total) if decl_total is not None else None,
             arithmetic_consistent=arith_ok,
             booking_windows=windows,
             max_booking_windows=max_win_int,
-            hours_formula=hours_formula,
+            hours_formula=hours_formula if effective_h > 0 else "",
             windows_formula=windows_formula,
+            time_status=time_status,
+            phase_breakdown={k: fmt_dec(v) for k, v in phase_map.items()},
+            step_components=step_comps,
             blockers=blockers,
+            major_issues=major_issues,
         )
 
     def _solve_budget(
@@ -780,7 +897,7 @@ class ScheduleResourceSolver:
     ) -> BudgetAssessment:
         currency = str(pricing.get("currency") or ("CNY" if "budget_limit_cny" in pricing else "USD"))
         limit = None
-        for lk in ("budget_limit", "budget_limit_cny", "budget_limit_usd", "max_budget"):
+        for lk in ("budget_limit", "budget_limit_cny", "budget_limit_usd", "max_budget", "total_budget"):
             if lk in pricing and pricing[lk] is not None:
                 limit = to_decimal(pricing[lk])
                 if limit is not None:
@@ -801,10 +918,34 @@ class ScheduleResourceSolver:
             formula = f"{parts} = {fmt_dec(computed)} {currency}"
             cost_formula = " + ".join(fmt_dec(v) for v in items_dec.values()) + f" = {fmt_dec(computed)} {currency}"
         else:
-            rate_hr = to_decimal(pricing.get("instrument_rate_per_hour"))
-            reag_ps = to_decimal(pricing.get("reagent_cost_per_sample")) or Decimal("0")
-            cons_ps = to_decimal(pricing.get("consumable_cost_per_sample")) or Decimal("0")
-            setup_fee = to_decimal(pricing.get("setup_fee")) or Decimal("0")
+            rate_hr = None
+            for rk in ("instrument_rate_per_hour", "hourly_rate", "rate_per_hour"):
+                if rk in pricing and pricing[rk] is not None:
+                    rate_hr = to_decimal(pricing[rk])
+                    if rate_hr is not None:
+                        break
+            reag_ps = Decimal("0")
+            for rgk in ("reagent_cost_per_sample", "reagent_gas_per_sample", "gas_cost_per_sample", "reagent_per_sample"):
+                if rgk in pricing and pricing[rgk] is not None:
+                    rv = to_decimal(pricing[rgk])
+                    if rv is not None:
+                        reag_ps = rv
+                        break
+            cons_ps = Decimal("0")
+            for cgk in ("consumable_cost_per_sample", "consumable_per_sample", "consumables_per_sample"):
+                if cgk in pricing and pricing[cgk] is not None:
+                    cv = to_decimal(pricing[cgk])
+                    if cv is not None:
+                        cons_ps = cv
+                        break
+            setup_fee = Decimal("0")
+            for sfk in ("setup_fee", "fixed_setup_fee", "alignment_fee"):
+                if sfk in pricing and pricing[sfk] is not None:
+                    sv = to_decimal(pricing[sfk])
+                    if sv is not None:
+                        setup_fee = sv
+                        break
+
             hps = to_decimal(pricing.get("hours_per_sample"))
             sc = to_decimal(plan.sample_count)
             tot_h = to_decimal(sched.schedule_total_hours)
@@ -844,10 +985,10 @@ class ScheduleResourceSolver:
                 {
                     "category": "time_and_cost",
                     "code": "BUDGET_ARITHMETIC_MISMATCH",
-                    "detail": f"Declared total cost {fmt_dec(decl)} {currency} != computed sum {fmt_dec(computed)} {currency}.",
+                    "detail": f"声明总费用 {fmt_dec(decl)} {currency} != 精确 Decimal 分项合计 {fmt_dec(computed)} {currency}。",
                     "locator": plan.locator,
                     "quote": plan.quote,
-                    "required_condition": f"Reconcile budget total with exact Decimal line-item sum ({fmt_dec(computed)} {currency}).",
+                    "required_condition": f"以精确分项加总（{fmt_dec(computed)} {currency}）修订经费总额。",
                 }
             )
 
@@ -879,7 +1020,7 @@ class ScheduleResourceSolver:
             blockers=blockers,
         )
 
-    def _solve_parameters(self, plan: CandidatePlan, bundle: ParsedBundle) -> list[ParameterCheckItem]:
+    def _solve_parameters(self, plan: CandidatePlan, bundle: ParsedBundle, is_multi_version: bool) -> list[ParameterCheckItem]:
         checks: list[ParameterCheckItem] = []
         numeric_env: dict[str, Decimal] = {}
         for pk, pv in plan.parameters.items():
@@ -888,7 +1029,6 @@ class ScheduleResourceSolver:
                 numeric_env[pk] = dv
                 numeric_env[pk.lower()] = dv
 
-        # Merge explicit JSON domains with verbatim SOP fallback domains (JSON takes precedence if same key)
         merged_domains: dict[str, dict[str, Any]] = {}
         for pname, spec in bundle.parameter_domains.items():
             if isinstance(spec, dict):
@@ -896,26 +1036,34 @@ class ScheduleResourceSolver:
                     **spec,
                     "_locator": str(spec.get("_locator") or f"case.json#/parameter_domains/{pname}"),
                     "_quote": str(spec.get("_quote") or f'"{pname}"'),
+                    "_source_kind": "json_domain",
                 }
         for fb in bundle.sop_fallback_domains:
-            norm_k = re.sub(r"\s+", "_", str(fb.get("param", "")).strip().lower())
-            if norm_k and norm_k not in {k.lower() for k in merged_domains}:
+            norm_k = normalize_param_token(str(fb.get("param", "")))
+            existing_norms = {normalize_param_token(k) for k in merged_domains}
+            if norm_k and norm_k not in existing_norms:
                 merged_domains[fb["param"]] = {
                     "min": fb.get("min"),
                     "max": fb.get("max"),
                     "unit": fb.get("unit", ""),
                     "_locator": fb.get("locator", ""),
                     "_quote": fb.get("quote", ""),
+                    "_source_kind": fb.get("source_kind", "sop_fallback"),
                 }
 
-        plan_params_low = {k.lower(): (k, v) for k, v in plan.parameters.items()}
+        # Build synonym-indexed lookup for plan parameters
+        plan_param_lookup: dict[str, tuple[str, Any]] = {}
+        for k, v in plan.parameters.items():
+            plan_param_lookup[k.lower()] = (k, v)
+            plan_param_lookup[normalize_param_token(k)] = (k, v)
+
+        matched_plan_keys: set[str] = set()
         for pname, spec in merged_domains.items():
-            dom_unit = str(spec.get("unit") or "")
-            loc = str(spec.get("_locator") or plan.locator)
-            qte = str(spec.get("_quote") or plan.quote)
-            hit = plan_params_low.get(pname.lower())
+            dom_unit = str(spec.get("unit") or spec.get("units") or "")
+            dom_loc = str(spec.get("_locator") or plan.locator)
+            dom_qte = str(spec.get("_quote") or plan.quote)
+            hit = plan_param_lookup.get(pname.lower()) or plan_param_lookup.get(normalize_param_token(pname))
             if hit is None:
-                # Only report missing for explicit JSON parameter_domains (not noisy SOP text hits)
                 if pname in bundle.parameter_domains:
                     checks.append(
                         ParameterCheckItem(
@@ -925,26 +1073,36 @@ class ScheduleResourceSolver:
                             domain_rule=self._describe_domain(spec),
                             status="not_reported",
                             severity="major",
-                            locator=loc,
-                            quote=qte,
-                            detail=f"Parameter '{pname}' defined in domain contract is not reported in {plan.version_id}.",
+                            locator=dom_loc,
+                            quote=dom_qte,
+                            detail=f"参数 {pname} 在参数域中定义但方案 {plan.version_id} 未报告设定值。",
+                            domain_locator=dom_loc,
                         )
                     )
                 continue
 
-            _, raw_val = hit
+            orig_k, raw_val = hit
+            matched_plan_keys.add(orig_k)
             val_unit = dom_unit
+            ev_loc = dom_loc
+            ev_qte = dom_qte
+            disp_name = pname
             if isinstance(raw_val, dict):
                 val_num = to_decimal(raw_val.get("value"))
                 val_unit = str(raw_val.get("unit") or dom_unit)
+                if raw_val.get("locator"):
+                    ev_loc = str(raw_val["locator"])
+                if raw_val.get("quote"):
+                    ev_qte = str(raw_val["quote"])
+                if raw_val.get("raw_name"):
+                    disp_name = f"{raw_val['raw_name']}({pname})"
             else:
                 val_num = to_decimal(raw_val)
                 m_u = re.match(r"^-?\d+(?:\.\d+)?\s*([A-Za-z°℃µμ/%]+)$", str(raw_val).strip())
                 if m_u:
                     val_unit = m_u.group(1)
 
-            # Allowed discrete non-numeric string check
-            allowed = spec.get("allowed_values")
+            allowed = spec.get("allowed_values") or spec.get("values") or spec.get("allowed") or spec.get("levels") or spec.get("one_of")
             if isinstance(allowed, list) and val_num is None:
                 ok_str = str(raw_val) in {str(x) for x in allowed}
                 checks.append(
@@ -954,10 +1112,11 @@ class ScheduleResourceSolver:
                         unit=val_unit,
                         domain_rule=f"allowed={allowed}",
                         status="satisfied" if ok_str else "violated",
-                        severity="info" if ok_str else "blocker",
-                        locator=loc,
-                        quote=qte,
-                        detail=f"{pname}={raw_val} {'in' if ok_str else 'not in'} allowed set {allowed}.",
+                        severity="info" if ok_str else ("blocker" if is_multi_version else "major"),
+                        locator=ev_loc,
+                        quote=ev_qte,
+                        detail=f"{disp_name}={raw_val} {'命中' if ok_str else '超出'}允许集合 {allowed}。",
+                        domain_locator=dom_loc,
                     )
                 )
                 continue
@@ -970,14 +1129,15 @@ class ScheduleResourceSolver:
                 checks.append(
                     ParameterCheckItem(
                         param=pname,
-                        value=raw_val,
+                        value=raw_val.get("value") if isinstance(raw_val, dict) else raw_val,
                         unit=val_unit,
                         domain_rule=self._describe_domain(spec),
                         status="violated",
-                        severity="blocker",
-                        locator=loc,
-                        quote=qte,
-                        detail=f"{pname} unit mismatch ({conv_msg}).",
+                        severity="blocker" if is_multi_version else "major",
+                        locator=ev_loc,
+                        quote=ev_qte,
+                        detail=f"{disp_name} 单位与参数域不可换算（{conv_msg}）。",
+                        domain_locator=dom_loc,
                     )
                 )
                 continue
@@ -988,21 +1148,42 @@ class ScheduleResourceSolver:
             v_issues: list[str] = []
             severity = "info"
             status = "satisfied"
+            hard_ceiling_hit = spec.get("_source_kind") == "sop_ceiling_fallback"
 
             if isinstance(allowed, list):
                 allowed_dec = [to_decimal(x) for x in allowed]
                 if not any(ad is not None and abs(conv_val - ad) <= Decimal("1e-9") for ad in allowed_dec):
-                    v_issues.append(f"{fmt_dec(conv_val)} not in discrete set {allowed}")
-                    status, severity = "violated", "blocker"
+                    v_issues.append(f"{fmt_dec(conv_val)} 不在离散允许集 {allowed}")
+                    status = "violated"
+                    severity = "blocker" if is_multi_version else "major"
 
-            d_min = to_decimal(spec.get("min") if spec.get("min") is not None else spec.get("min_val"))
-            d_max = to_decimal(spec.get("max") if spec.get("max") is not None else spec.get("max_val"))
+            d_min = None
+            for mk in ("min", "min_val", "minimum", "lower", "range_min", "from"):
+                if spec.get(mk) is not None:
+                    d_min = to_decimal(spec[mk])
+                    if d_min is not None:
+                        break
+            d_max = None
+            for mk in ("max", "max_val", "maximum", "upper", "range_max", "to"):
+                if spec.get(mk) is not None:
+                    d_max = to_decimal(spec[mk])
+                    if d_max is not None:
+                        break
+
             if d_min is not None and conv_val < d_min:
                 v_issues.append(f"{fmt_dec(conv_val)} < min {fmt_dec(d_min)} {dom_unit}")
-                status, severity = "violated", "blocker"
+                status = "violated"
+                severity = "blocker" if (is_multi_version or hard_ceiling_hit) else "major"
             if d_max is not None and conv_val > d_max:
                 v_issues.append(f"{fmt_dec(conv_val)} > max {fmt_dec(d_max)} {dom_unit}")
-                status, severity = "violated", "blocker"
+                status = "violated"
+                severity = "blocker" if (is_multi_version or hard_ceiling_hit) else "major"
+
+            for floor_key in ("hardware_floor", "safety_floor", "material_floor"):
+                fval = to_decimal(spec.get(floor_key))
+                if fval is not None and conv_val < fval:
+                    v_issues.append(f"{fmt_dec(conv_val)} < {floor_key} {fmt_dec(fval)} {dom_unit}")
+                    status, severity = "violated", "blocker"
 
             for ceil_key in ("safety_ceiling", "hardware_ceiling", "material_ceiling"):
                 cval = to_decimal(spec.get(ceil_key))
@@ -1011,15 +1192,29 @@ class ScheduleResourceSolver:
                         v_issues.append(f"{fmt_dec(conv_val)} > {ceil_key} {fmt_dec(cval)} {dom_unit}")
                         status, severity = "violated", "blocker"
                     elif ceil_key == "safety_ceiling" and conv_val == cval and status == "satisfied":
-                        v_issues.append(f"{fmt_dec(conv_val)} equals safety_ceiling {fmt_dec(cval)} (requires interlock verification)")
+                        v_issues.append(f"{fmt_dec(conv_val)} 恰处 safety_ceiling={fmt_dec(cval)} 临界值（需安全联锁复核）")
                         status, severity = "boundary_warning", "major"
 
             step = to_decimal(spec.get("step") or spec.get("step_size"))
             if step is not None and step > 0 and status == "satisfied":
-                anchor = d_min if d_min is not None else Decimal("0")
-                rem = abs((conv_val - anchor) % step)
-                if rem > Decimal("1e-9") and abs(step - rem) > Decimal("1e-9"):
-                    v_issues.append(f"{fmt_dec(conv_val)} off step grid (anchor={fmt_dec(anchor)}, step={fmt_dec(step)})")
+                # Anchor to min_val (and allow hardware_floor/safety_floor as valid physical grid anchor when present)
+                anchors: list[Decimal] = []
+                if d_min is not None:
+                    anchors.append(d_min)
+                for fk in ("hardware_floor", "safety_floor"):
+                    fv = to_decimal(spec.get(fk))
+                    if fv is not None and fv not in anchors:
+                        anchors.append(fv)
+                if not anchors:
+                    anchors.append(Decimal("0"))
+                on_grid = False
+                for anc in anchors:
+                    rem = abs((conv_val - anc) % step)
+                    if rem <= Decimal("1e-9") or abs(step - rem) <= Decimal("1e-9"):
+                        on_grid = True
+                        break
+                if not on_grid:
+                    v_issues.append(f"{fmt_dec(conv_val)} 偏离步长网格（anchor={fmt_dec(anchors[0])}, step={fmt_dec(step)}）")
                     status, severity = "violated", "blocker"
 
             checks.append(
@@ -1030,9 +1225,28 @@ class ScheduleResourceSolver:
                     domain_rule=self._describe_domain(spec),
                     status=status,
                     severity=severity,
-                    locator=loc,
-                    quote=qte,
-                    detail="; ".join(v_issues) if v_issues else f"{pname}={fmt_dec(conv_val)} {dom_unit} within domain.",
+                    locator=ev_loc,
+                    quote=ev_qte,
+                    detail="; ".join(v_issues) if v_issues else f"{disp_name}={fmt_dec(conv_val)} {dom_unit} 处于允许参数域内。",
+                    domain_locator=dom_loc,
+                )
+            )
+
+        # Surface protocol parameters that lack any domain definition as not_reported
+        for pk, raw_val in plan.parameters.items():
+            if pk in matched_plan_keys or not isinstance(raw_val, dict):
+                continue
+            checks.append(
+                ParameterCheckItem(
+                    param=pk,
+                    value=raw_val.get("value"),
+                    unit=str(raw_val.get("unit") or ""),
+                    domain_rule="not_reported",
+                    status="not_reported",
+                    severity="major",
+                    locator=str(raw_val.get("locator") or plan.locator),
+                    quote=str(raw_val.get("quote") or plan.quote),
+                    detail=f"参数 {raw_val.get('raw_name', pk)} 缺少有限参数域定义，无法判定是否越界。",
                 )
             )
 
@@ -1055,17 +1269,33 @@ class ScheduleResourceSolver:
                     continue
                 ok_c, witness = SafeLinearEvaluator.evaluate_inequality(expr, numeric_env)
                 if ok_c is False:
+                    inv_map = (
+                        (" <= ", " > ", "违反上限 <="),
+                        (" < ", " >= ", "违反上限 <"),
+                        (" >= ", " < ", "违反下限 >="),
+                        (" > ", " <= ", "违反下限 >"),
+                        (" == ", " != ", "违反等式 =="),
+                    )
+                    actual_rel = witness
+                    detail_rel = witness
+                    for op_in, op_viol, reason_zh in inv_map:
+                        if op_in in witness:
+                            lhs_v, rhs_v = witness.split(op_in, 1)
+                            actual_rel = f"{lhs_v}{op_viol}{rhs_v}"
+                            detail_rel = f"{lhs_v}{op_viol}{rhs_v}（{reason_zh} {rhs_v}）"
+                            break
                     checks.append(
                         ParameterCheckItem(
                             param=cid,
-                            value=witness,
+                            value=actual_rel,
                             unit="",
                             domain_rule=expr,
                             status="violated",
                             severity="blocker",
                             locator=f"case.json#/{ckey}/{idx}",
                             quote=expr,
-                            detail=f"耦合约束 {cid} 越界：{witness}。",
+                            detail=f"耦合约束 {cid} 越界：{detail_rel}。",
+                            domain_locator=f"case.json#/{ckey}/{idx}",
                         )
                     )
                 elif ok_c is True:
@@ -1079,7 +1309,8 @@ class ScheduleResourceSolver:
                             severity="info",
                             locator=f"case.json#/{ckey}/{idx}",
                             quote=expr,
-                            detail=f"Coupled constraint {cid} satisfied: {witness}.",
+                            detail=f"耦合约束 {cid} 满足：{witness}。",
+                            domain_locator=f"case.json#/{ckey}/{idx}",
                         )
                     )
 
@@ -1110,7 +1341,8 @@ class ScheduleResourceSolver:
                             severity="blocker",
                             locator=str(me.get("locator") or f"case.json#/mutual_exclusions/{idx}"),
                             quote=str(me.get("quote") or me.get("rule_text") or me),
-                            detail=f"Mutual exclusion violated: {me['if_param']}={fmt_dec(p_val)} incompatible with {me['forbid_resource']}.",
+                            detail=f"触发参数-材料互斥硬阻断：{me['if_param']}={fmt_dec(p_val)} 严禁联用 {me['forbid_resource']}。",
+                            domain_locator=str(me.get("locator") or f"case.json#/mutual_exclusions/{idx}"),
                         )
                     )
         return checks
@@ -1118,19 +1350,23 @@ class ScheduleResourceSolver:
     @staticmethod
     def _describe_domain(spec: dict[str, Any]) -> str:
         parts: list[str] = []
-        lo = spec.get("min") if spec.get("min") is not None else spec.get("min_val")
-        hi = spec.get("max") if spec.get("max") is not None else spec.get("max_val")
+        lo = next((spec[k] for k in ("min", "min_val", "minimum", "lower") if spec.get(k) is not None), None)
+        hi = next((spec[k] for k in ("max", "max_val", "maximum", "upper") if spec.get(k) is not None), None)
         if lo is not None or hi is not None:
             parts.append(f"[{lo if lo is not None else '-inf'}, {hi if hi is not None else '+inf'}]")
         if spec.get("step") or spec.get("step_size"):
             parts.append(f"step={spec.get('step') or spec.get('step_size')}")
-        for ck, lbl in (("safety_ceiling", "safety"), ("hardware_ceiling", "hw"), ("material_ceiling", "mat")):
+        for fk, lbl in (("hardware_floor", "hw>="), ("safety_floor", "safety>=")):
+            if spec.get(fk) is not None:
+                parts.append(f"{lbl}{spec[fk]}")
+        for ck, lbl in (("safety_ceiling", "safety<="), ("hardware_ceiling", "hw<="), ("material_ceiling", "mat<=")):
             if spec.get(ck) is not None:
-                parts.append(f"{lbl}<={spec[ck]}")
-        if spec.get("allowed_values"):
-            parts.append(f"set={spec['allowed_values']}")
-        if spec.get("unit"):
-            parts.append(str(spec["unit"]))
+                parts.append(f"{lbl}{spec[ck]}")
+        allowed = spec.get("allowed_values") or spec.get("values") or spec.get("allowed")
+        if allowed:
+            parts.append(f"set={allowed}")
+        if spec.get("unit") or spec.get("units"):
+            parts.append(str(spec.get("unit") or spec.get("units")))
         return " ".join(parts) or "specified"
 
     def _solve_resources(self, plan: CandidatePlan, inventory: list[InventoryEntry]) -> list[ResourceMatchItem]:
@@ -1163,7 +1399,7 @@ class ScheduleResourceSolver:
                     )
                 )
             else:
-                inv_st = self.classify_resource_state(best.raw_status)
+                inv_st = self.classify_resource_state(best.raw_status, best.quantity, best.lead_time_days)
                 eff_st = inv_st
                 if plan_st is not None and STATE_SEVERITY[plan_st] > STATE_SEVERITY[inv_st]:
                     eff_st = plan_st
@@ -1184,42 +1420,85 @@ class ScheduleResourceSolver:
         return matches
 
     @staticmethod
-    def _solve_samples(plan: CandidatePlan, inventory: list[InventoryEntry]) -> dict[str, Any]:
+    def _solve_samples(plan: CandidatePlan, inventory: list[InventoryEntry], case_payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = case_payload or {}
         sc = to_decimal(plan.sample_count)
         gc = to_decimal(plan.group_count) or Decimal("1")
         rc = to_decimal(plan.replicates) or Decimal("1")
+        s_loc = plan.sample_evidence.get("locator") or plan.locator
+        s_qte = plan.sample_evidence.get("quote") or plan.quote
+
         if sc is None:
-            return {"status": "not_reported", "required": None, "available": None, "formula": "sample_count not reported", "detail": "Sample count not reported.", "locator": plan.locator, "quote": plan.quote}
+            return {
+                "status": "not_reported",
+                "required": None,
+                "available": None,
+                "shortfall": 0,
+                "formula": "sample_count not reported",
+                "detail": "方案未明示样本数/组数/重复数，无法核算需求量（不臆补数字）。",
+                "locator": s_loc,
+                "quote": s_qte,
+            }
         required = sc * gc * rc
         sample_rows = [
-            e for e in inventory
-            if any(tok in (e.category + " " + e.name).lower() for tok in ("sample", "样本", "serum", "plasma", "whey", "feed", "aliquot", "specimens"))
+            e
+            for e in inventory
+            if any(tok in (e.category + " " + e.name + " " + e.spec).lower() for tok in ("sample", "样本", "血清", "血浆", "外周血", "serum", "plasma", "whey", "feed", "aliquot", "specimen"))
         ]
-        if not sample_rows:
+        avail: Decimal | None = None
+        avail_loc = ""
+        avail_qte = ""
+        if sample_rows:
+            avail = sum((to_decimal(e.quantity) or Decimal("0") for e in sample_rows), Decimal("0"))
+            avail_loc = sample_rows[0].locator
+            avail_qte = sample_rows[0].quote
+        elif isinstance(payload.get("samples"), dict):
+            for ak in ("available", "available_n", "count", "stock", "total"):
+                if payload["samples"].get(ak) is not None:
+                    avail = to_decimal(payload["samples"][ak])
+                    avail_loc = f"case.json#/samples/{ak}"
+                    avail_qte = f'"{ak}": {payload["samples"][ak]}'
+                    break
+
+        formula_core = f"{fmt_dec(sc, 0)} × {fmt_dec(gc, 0)} × {fmt_dec(rc, 0)} = {fmt_dec(required, 0)}"
+        if avail is None:
             return {
                 "status": "not_reported",
                 "required": fmt_dec(required, 0),
                 "available": None,
-                "formula": f"{fmt_dec(sc, 0)} * {fmt_dec(gc, 0)} * {fmt_dec(rc, 0)} = {fmt_dec(required, 0)}",
-                "detail": "No sample inventory row found; availability cannot be assumed.",
-                "locator": plan.locator,
-                "quote": plan.quote,
+                "shortfall": 0,
+                "formula": formula_core,
+                "detail": "未在台账中检出样本库存行，无法核验样本是否充足。",
+                "locator": s_loc,
+                "quote": s_qte,
             }
-        avail = sum((to_decimal(e.quantity) or Decimal("0") for e in sample_rows), Decimal("0"))
-        formula = f"required={fmt_dec(sc, 0)}*{fmt_dec(gc, 0)}*{fmt_dec(rc, 0)}={fmt_dec(required, 0)} vs available={fmt_dec(avail, 0)}"
+        formula = f"required={formula_core} vs available={fmt_dec(avail, 0)}"
         if avail >= required:
-            return {"status": "sufficient", "required": fmt_dec(required, 0), "available": fmt_dec(avail, 0), "formula": formula, "detail": "Sample stock sufficient.", "locator": sample_rows[0].locator, "quote": sample_rows[0].quote}
-        deficit_ratio = (required - avail) / required if required > 0 else Decimal("1")
+            return {
+                "status": "sufficient",
+                "required": fmt_dec(required, 0),
+                "available": fmt_dec(avail, 0),
+                "shortfall": 0,
+                "formula": formula,
+                "detail": "在库样本量覆盖方案需求。",
+                "locator": avail_loc or s_loc,
+                "quote": avail_qte or s_qte,
+            }
+        shortfall = required - avail
+        deficit_ratio = shortfall / required if required > 0 else Decimal("1")
         sev = "blocker" if deficit_ratio > Decimal("0.5") else "deficit"
         return {
             "status": sev,
             "required": fmt_dec(required, 0),
             "available": fmt_dec(avail, 0),
+            "shortfall": fmt_dec(shortfall, 0),
             "deficit_ratio": fmt_dec(deficit_ratio * Decimal("100"), 1) + "%",
             "formula": formula,
-            "detail": f"样本缺口：{fmt_dec(required, 0)}>{fmt_dec(avail, 0)}（缺口 {fmt_dec(deficit_ratio * Decimal('100'), 1)}%）。",
-            "locator": sample_rows[0].locator,
-            "quote": sample_rows[0].quote,
+            "detail": f"样本缺口：{fmt_dec(required, 0)} > {fmt_dec(avail, 0)}（缺口 {fmt_dec(shortfall, 0)} 份，占比 {fmt_dec(deficit_ratio * Decimal('100'), 1)}%）。",
+            "locator": avail_loc or s_loc,
+            "quote": avail_qte or s_qte,
+            "protocol_locator": s_loc,
+            "protocol_quote": s_qte,
         }
 
     @staticmethod
@@ -1257,6 +1536,10 @@ class ScheduleResourceSolver:
     def _select_recommended(results: list[PlanSolveResult]) -> tuple[str | None, str]:
         if not results:
             return None, "未检测到候选方案版本。"
+        if len(results) == 1 and results[0].is_single_protocol_fallback:
+            r0 = results[0]
+            h_s = f"工时 {r0.schedule.schedule_total_hours} h" if r0.schedule.schedule_total_hours != "0" else "工时未明示"
+            return (r0.version_id if r0.verdict != "infeasible" else None), f"单版本方案核查（{r0.verdict_zh}）：{len(r0.hard_blockers)} 项硬阻断、{len(r0.conditional_gates)} 项前置/重要修订项（{h_s}）。"
         viable = sorted([r for r in results if r.verdict != "infeasible"], key=lambda r: r.score_tuple)
         if not viable:
             best = min(results, key=lambda r: (len(r.hard_blockers), len(r.conditional_gates)))
@@ -1299,7 +1582,6 @@ class ScheduleResourceSolver:
     def _extract_coupling_witnesses(
         plan: CandidatePlan, bundle: ParsedBundle, param_checks: list[ParameterCheckItem]
     ) -> list[str]:
-        """Builds explicit substituted coupling witnesses for EVERY candidate (both passing and failing)."""
         witnesses: list[str] = []
         p_vals: dict[str, str] = {}
         for k, v in plan.parameters.items():
@@ -1310,18 +1592,13 @@ class ScheduleResourceSolver:
             if pc.unit != "" or not pc.domain_rule or pc.param.startswith("mutual_exclusion"):
                 continue
             val_str = str(pc.value or "").strip()
-            # Format failed `lhs <= rhs` cleanly as `lhs>rhs (FAIL)` and passing as `lhs<=rhs (PASS)`
             lhs_expr = pc.domain_rule.split("<=")[0].split(">=")[0].split("<")[0].split(">")[0].strip()
             sub_lhs = lhs_expr
             for pk, pv in sorted(p_vals.items(), key=lambda kv: -len(kv[0])):
                 sub_lhs = re.sub(rf"\b{re.escape(pk)}\b", pv, sub_lhs)
             sub_lhs = re.sub(r"\s+", "", sub_lhs)
-            if pc.status == "violated":
-                cmp_disp = val_str.replace(" <= ", ">").replace(" < ", ">=").replace(" >= ", "<").replace(" > ", "<=").replace(" ", "")
-                tag = "FAIL"
-            else:
-                cmp_disp = val_str.replace(" ", "")
-                tag = "PASS"
+            cmp_disp = val_str.replace(" ", "")
+            tag = "FAIL" if pc.status == "violated" else "PASS"
             if sub_lhs and sub_lhs != cmp_disp and not any(ch.isalpha() for ch in sub_lhs):
                 witnesses.append(f"{pc.param}: {sub_lhs}={cmp_disp} ({tag})")
             else:
@@ -1339,14 +1616,13 @@ class ScheduleResourceSolver:
         sample_chk: dict[str, Any],
         cond_gates: list[dict[str, Any]],
     ) -> str:
-        """Dynamically derives concrete numeric remediation thresholds from ceilings, inventory, and domain bounds."""
         parts: list[str] = []
         pricing = bundle.pricing_contract
         hps = to_decimal(pricing.get("hours_per_sample"))
-        rate_hr = to_decimal(pricing.get("instrument_rate_per_hour"))
-        reag_ps = to_decimal(pricing.get("reagent_cost_per_sample")) or Decimal("0")
-        cons_ps = to_decimal(pricing.get("consumable_cost_per_sample")) or Decimal("0")
-        setup_fee = to_decimal(pricing.get("setup_fee")) or Decimal("0")
+        rate_hr = to_decimal(pricing.get("instrument_rate_per_hour") or pricing.get("hourly_rate"))
+        reag_ps = to_decimal(pricing.get("reagent_cost_per_sample") or pricing.get("reagent_gas_per_sample")) or Decimal("0")
+        cons_ps = to_decimal(pricing.get("consumable_cost_per_sample") or pricing.get("consumable_per_sample")) or Decimal("0")
+        setup_fee = to_decimal(pricing.get("setup_fee") or pricing.get("fixed_setup_fee")) or Decimal("0")
         b_lim = to_decimal(budget.budget_limit)
         spw = to_decimal(pricing.get("samples_per_window"))
         max_w = to_decimal(pricing.get("max_booking_windows"))
@@ -1365,8 +1641,7 @@ class ScheduleResourceSolver:
                 if ah is not None and ah > 0:
                     h_caps.append(ah)
             if h_caps:
-                min_h = min(h_caps)
-                caps.append(int(min_h // hps))
+                caps.append(int(min(h_caps) // hps))
             if b_lim is not None and rate_hr is not None:
                 per_sample_cost = hps * rate_hr + reag_ps + cons_ps
                 if per_sample_cost > 0 and b_lim > setup_fee:
@@ -1396,10 +1671,14 @@ class ScheduleResourceSolver:
                     spec = bundle.parameter_domains.get(pc.param) or {}
                     ceils = [to_decimal(spec.get(k)) for k in ("safety_ceiling", "hardware_ceiling", "material_ceiling", "max_val", "max")]
                     ceils_ok = [c for c in ceils if c is not None]
+                    floors = [to_decimal(spec.get(k)) for k in ("hardware_floor", "safety_floor", "min_val", "min")]
+                    floors_ok = [f for f in floors if f is not None]
                     step = to_decimal(spec.get("step") or spec.get("step_size"))
-                    if "step grid" in pc.detail and step is not None:
+                    if "步长网格" in pc.detail and step is not None:
                         lim_s = f"<={fmt_dec(min(ceils_ok))}{pc.unit}" if ceils_ok else ""
                         parts.append(f"{pc.param}按步进{fmt_dec(step)}{lim_s}")
+                    elif "floor" in pc.detail and floors_ok:
+                        parts.append(f"{pc.param}>={fmt_dec(max(floors_ok))}{pc.unit}")
                     elif ceils_ok:
                         parts.append(f"{pc.param}<={fmt_dec(min(ceils_ok))}{pc.unit}")
                     else:
