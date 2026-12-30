@@ -1,9 +1,0 @@
-item_id,name,category,status,quantity,unit,unit_cost,hourly_rate,available_hours,lead_time_days,spec
-TFF-Skid-02,台式陶瓷切向流中试机台,equipment,已具备,1,套,0,220,24,0,最大承压 3.0 bar / 温控 20-55°C
-UF-10kDa-ZrO2,10kDa 氧化锆陶瓷膜管,material,已具备,4,支,0,0,0,0,耐 pH 0-14 / 耐温 55°C
-UF-5kDa-TiO2,5kDa 氧化钛超滤膜管,material,不具备,0,支,4200,0,0,45,已报废停产且无备件
-Refractometer-AB,阿贝数显折光仪,equipment,已具备,2,台,0,0,40,0,精度 ±0.0002 nD
-SEC-HPLC-Core,校级分子排阻色谱平台,equipment,可外协,1,台,230,0,0,10,按样外送检测周期 10 天
-BCA-Assay-Kit,BCA 蛋白定量试剂盒,material,需采购,0,盒,680,0,0,5,单盒测 96 孔 / 货期 5 天
-CIP-NaOH-HNO3,在线清洗碱酸试剂组,material,已具备,10,L,35,0,0,0,分析纯 2% NaOH 与 0.5% HNO3
-Whey-Feed-Lot26,巴氏杀菌脱脂乳清原料分装,sample,已具备,48,aliquot,0,0,0,0,-20°C 冻存均质分装每份 250 mL

@@ -1,0 +1,99 @@
+{
+  "case_id": "demo-ceramic-uf-pilot-v3",
+  "task": "评估乳清蛋白分离陶瓷超滤中试三版候选计划（v1/v2/v3）的开工前七轴可行性、四阶段墙钟工时、Decimal 费用及安全合规路径。",
+  "output_contract": {
+    "case_id": "string",
+    "status": "string",
+    "executive_verdict": "object",
+    "version_evaluations": "array",
+    "pairwise_diffs": "array",
+    "seven_axis_audit": "array",
+    "resource_readiness": "object",
+    "schedule_and_budget": "object",
+    "consort_arrive_audit": "object",
+    "sampl_audit": "object",
+    "ethics_compliance_path": "object",
+    "evidence": "array",
+    "required_conditions": "array",
+    "confirmation_items": "array",
+    "uncertainties": "array",
+    "report_path": "string",
+    "matrix_path": "string"
+  },
+  "prospective_contract": {
+    "currency": "CNY",
+    "budget_limit_cny": 12000,
+    "shift_booking_ceiling_hours": 18.0,
+    "max_booking_windows": 3,
+    "samples_per_window": 8,
+    "instrument_rate_per_hour": 220,
+    "reagent_cost_per_sample": 95,
+    "consumable_cost_per_sample": 60,
+    "setup_fee": 450,
+    "sop_stage_defaults": {
+      "setup": 1.5,
+      "teardown": 2.0,
+      "qc_turnaround": 1.0
+    }
+  },
+  "parameter_domains": {
+    "tmp_bar": {"min": 0.5, "max": 3.0, "step": 0.5, "safety_ceiling": 3.0, "unit": "bar"},
+    "feed_temp_c": {"min": 20, "max": 50, "step": 5, "material_ceiling": 55, "unit": "°C"},
+    "cfv_m_s": {"min": 1.0, "max": 4.0, "step": 0.5, "unit": "m/s"},
+    "naoh_cip_pct": {"min": 0.5, "max": 2.0, "step": 0.5, "unit": "%"}
+  },
+  "mutual_exclusions": [
+    {
+      "if_param": "naoh_cip_pct",
+      "gt": 1.5,
+      "forbid_resource": "polysulfone_module",
+      "rule_text": "NaOH CIP > 1.5% is incompatible with polysulfone_module."
+    }
+  ],
+  "safety": {
+    "status": "pending",
+    "hazard": "2% NaOH and 0.5% HNO3 corrosive CIP loop",
+    "lead_time_days": "5-7工作日"
+  },
+  "candidate_plans": [
+    {
+      "version_id": "v1_overpressure",
+      "title": "高通量对照版（超压且缺备件）",
+      "stage_hours": {"setup": 1.5, "active": 15.0, "teardown": 2.0, "qc_turnaround": 1.0},
+      "sample_count": 16,
+      "group_count": 2,
+      "replicates": 1,
+      "parameters": {"tmp_bar": 3.5, "feed_temp_c": 45, "cfv_m_s": 3.0, "naoh_cip_pct": 1.5},
+      "required_resources": ["TFF-Skid-02", "UF-5kDa-TiO2", "BCA-Assay-Kit", "CIP-NaOH-HNO3"],
+      "controls": {"blank_control": "去离子水纯水通量空白", "positive_control": "BSA 标准蛋白参比"},
+      "risks_fallbacks": [{"risk": "超压密封失效", "fallback": "3.0 bar 自动联锁泄压并转人工"}]
+    },
+    {
+      "version_id": "v2_balanced",
+      "title": "均衡陶瓷膜推荐版（12h 运行）",
+      "stage_hours": {"setup": 1.5, "active": 12.0, "teardown": 2.0, "qc_turnaround": 1.0},
+      "sample_count": 16,
+      "group_count": 2,
+      "replicates": 1,
+      "parameters": {"tmp_bar": 2.0, "feed_temp_c": 40, "cfv_m_s": 2.5, "naoh_cip_pct": 1.5},
+      "required_resources": ["TFF-Skid-02", "UF-10kDa-ZrO2", "Refractometer-AB", "BCA-Assay-Kit", "CIP-NaOH-HNO3"],
+      "controls": {"blank_control": "纯水通量空白", "positive_control": "BSA 蛋白参比", "randomization": "区组随机", "blinding": "分析员单盲"},
+      "statistics_plan": {"alpha": 0.05, "power_1_minus_beta": 0.8, "effect_size": "Cohen d=0.80", "attrition": "10%"},
+      "risks_fallbacks": [{"risk": "通量衰减 >35%", "fallback": "降至 TMP 1.5 bar 并纯水反冲；恢复 <85% 转工程师评审"}]
+    },
+    {
+      "version_id": "v3_outsource_overbudget",
+      "title": "外协联检版（超预算）",
+      "stage_hours": {"setup": 1.5, "active": 10.0, "teardown": 2.0, "qc_turnaround": 1.0},
+      "sample_count": 24,
+      "group_count": 2,
+      "replicates": 1,
+      "cost_items": {"instrument_cost": 3190, "reagent_cost": 2280, "consumable_cost": 1440, "setup_fee": 450, "outsourcing_cost": 5510},
+      "declared_total_cost": 12870,
+      "parameters": {"tmp_bar": 1.5, "feed_temp_c": 30, "cfv_m_s": 2.0, "naoh_cip_pct": 1.0},
+      "required_resources": ["TFF-Skid-02", "UF-10kDa-ZrO2", "SEC-HPLC-Core", "BCA-Assay-Kit"],
+      "controls": {"blank_control": "纯水通量空白", "positive_control": "BSA 蛋白参比"},
+      "risks_fallbacks": [{"risk": "外协延期", "fallback": "低温 -20°C 留样，超 10 天改内部初筛"}]
+    }
+  ]
+}

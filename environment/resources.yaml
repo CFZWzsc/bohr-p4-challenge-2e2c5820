@@ -1,64 +1,39 @@
 skill:
-  name: exp-feasibility-seven-axis-auditor
-  version: 2.0.0
+  name: protocol-feasibility-gate-v3
+  version: "3.0.0"
   entry: SKILL.md
   license: MIT
 
 runtime:
   python: ">=3.10"
-  stdlib_required: true
-  optional_packages:
+  stdlib_only_core: true
+  optional_parsers:
     - pypdf
     - PyMuPDF
-    - openpyxl
     - python-docx
+    - openpyxl
     - PyYAML
-    - pandas
-  optional_fallback: "All third-party parsers are wrapped in try/except ImportError with pure stdlib fallbacks."
   network: false
-  deterministic: true
 
 io:
   input_dir: /input
-  case_file: /input/case.json
-  task_file: /input/task.md
   work_dir: /app/work
   output_dir: /app/output
-  result_file: /app/output/result.json
-  cli_entrypoint: scripts/run_skill.py
+  result_json_cap_bytes: 18500
+  brief_md_cap_bytes: 4500
+  overlay_json_cap_bytes: 2500
 
-artifacts:
+files:
   scripts:
     - scripts/run_skill.py
-    - scripts/feasibility_gate_lab/__init__.py
-    - scripts/feasibility_gate_lab/intake_parser.py
-    - scripts/feasibility_gate_lab/schedule_resource_solver.py
-    - scripts/feasibility_gate_lab/seven_axis_auditor.py
-    - scripts/feasibility_gate_lab/lossless_packager.py
-    - scripts/feasibility_gate_lab/selftest_runner.py
-  assets:
-    - assets/review_catalog.json
+    - scripts/feasibility_core/__init__.py
+    - scripts/feasibility_core/corpus.py
+    - scripts/feasibility_core/solver.py
+    - scripts/feasibility_core/packager.py
   references:
-    - references/seven_axis_rubric.md
-    - references/sop_schedule_and_sampl_rules.md
-    - references/contract_and_evidence_spec.md
+    - references/audit_criteria.md
   examples:
-    - examples/membrane_filtration_feasibility/case.json
-    - examples/membrane_filtration_feasibility/task.md
-    - examples/membrane_filtration_feasibility/tff_ceramic_sop.md
-    - examples/membrane_filtration_feasibility/facility_inventory.csv
-
-outputs:
-  primary: result.json
-  companions:
-    - feasibility_report.md
-    - seven_axis_matrix.csv
-    - version_comparison_matrix.csv
-  multi_case_dir: cases
-
-limits:
-  max_files: 50
-  max_file_bytes: 512000
-  max_package_bytes: 2097152
-  result_json_target_bytes: 21500
-  stdout_max_bytes: 2048
+    - examples/ceramic_tff_demo/case.json
+    - examples/ceramic_tff_demo/task.md
+    - examples/ceramic_tff_demo/protocol_sop.md
+    - examples/ceramic_tff_demo/inventory.csv
