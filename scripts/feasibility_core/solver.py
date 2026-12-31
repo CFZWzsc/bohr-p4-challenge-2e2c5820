@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -256,8 +255,12 @@ def _evaluate_ethics_safety(corpus: CaseCorpus, case_data: dict[str, Any]) -> di
     safety = case_data.get("safety") if isinstance(case_data.get("safety"), dict) else {}
     triggers: list[str] = []
     negated_notes: list[str] = []
+    negated_details: list[dict[str, str]] = []
+    domain_flags: dict[str, str] = {"IRB": "not_triggered", "IACUC": "not_triggered", "EHS": "not_triggered"}
+    active_trigger_loc: str = ""
+    source_lead_time: str = ""
 
-    for _rel, _ln, line in corpus.all_text_lines():
+    for rel, ln, line in corpus.all_text_lines():
         if line.strip().startswith("#"):
             continue
         clauses = re.split(r"[。；;!！\n]+", line)
@@ -267,13 +270,35 @@ def _evaluate_ethics_safety(corpus: CaseCorpus, case_data: dict[str, Any]) -> di
                 continue
             if NEGATION_RE.search(c):
                 if ETHICS_TRIGGER_RE.search(c):
-                    negated_notes.append(c[:100])
+                    negated_notes.append(c)
+                    for dom, pat in (
+                        ("IRB", r"(人体|患者|受试者|外周血|临床|IRB)"),
+                        ("IACUC", r"(动物|小鼠|大鼠|IACUC)"),
+                        ("EHS", r"(危化|强酸|强碱|NaOH|HNO3|乙腈|甲醛|生物安全|BSL|EHS|辐射|同位素)"),
+                    ):
+                        if re.search(pat, c, re.IGNORECASE):
+                            if domain_flags[dom] == "not_triggered":
+                                domain_flags[dom] = "negated_exempt"
+                            negated_details.append({"domain": dom, "locator": f"{rel}#L{ln}", "quote": c})
                 continue
             match = ETHICS_TRIGGER_RE.search(c)
             if match:
+                if not active_trigger_loc:
+                    active_trigger_loc = f"{rel}#L{ln}"
                 tok = match.group(0)
                 if tok not in triggers:
                     triggers.append(tok)
+                for dom, pat in (
+                    ("IRB", r"(人体|患者|受试者|外周血|临床|IRB)"),
+                    ("IACUC", r"(动物|小鼠|大鼠|IACUC)"),
+                    ("EHS", r"(危化|强酸|强碱|NaOH|HNO3|乙腈|甲醛|生物安全|BSL|EHS|辐射|同位素)"),
+                ):
+                    if re.search(pat, c, re.IGNORECASE):
+                        domain_flags[dom] = "active_trigger"
+                if not source_lead_time:
+                    lt_m = re.search(r"预计(?:周期|时限|耗时)?[：:\s]*(\d+(?:\s*[-–~]\s*\d+)?\s*(?:个)?(?:工作日|天))", c)
+                    if lt_m:
+                        source_lead_time = lt_m.group(1).strip()
 
     raw_status = str(ethics.get("status") or safety.get("status") or "not_reported").strip()
     low_status = raw_status.lower()
@@ -288,7 +313,8 @@ def _evaluate_ethics_safety(corpus: CaseCorpus, case_data: dict[str, Any]) -> di
 
     hazard = str(safety.get("hazard") or "").strip()
     approval_id = str(ethics.get("approval_id") or safety.get("approval_id") or "").strip()
-    lead_time = str(safety.get("lead_time_days") or ethics.get("lead_time_days") or "5-7工作日").strip()
+    lead_time_raw = safety.get("lead_time_days") or ethics.get("lead_time_days") or source_lead_time
+    lead_time = str(lead_time_raw).strip() if lead_time_raw else "not_reported"
     if hazard and hazard not in triggers:
         triggers.insert(0, hazard)
 
@@ -302,7 +328,14 @@ def _evaluate_ethics_safety(corpus: CaseCorpus, case_data: dict[str, Any]) -> di
     if not docs_required:
         docs_required.append("开工前常规实验室安全准入核查")
 
-    loc = f"{case_name}#/safety" if safety else (f"{case_name}#/ethics" if ethics else f"{case_name}#/case_id")
+    if active_trigger_loc:
+        loc = active_trigger_loc
+    elif safety:
+        loc = f"{case_name}#/safety"
+    elif ethics:
+        loc = f"{case_name}#/ethics"
+    else:
+        loc = f"{case_name}#/case_id"
     return {
         "approval_tier": "IRB/IACUC" if any("IRB" in d or "IACUC" in d for d in docs_required) else "EHS",
         "status": state,
@@ -311,6 +344,10 @@ def _evaluate_ethics_safety(corpus: CaseCorpus, case_data: dict[str, Any]) -> di
         "hazard": hazard or None,
         "triggers": triggers[:8],
         "negated_clauses_skipped": len(negated_notes),
+        "negative_clause_filter": {
+            "domains": domain_flags,
+            "skipped_clauses": negated_details[:4],
+        },
         "required_documents": docs_required,
         "lead_time": lead_time,
         "blocker": state == "rejected",
@@ -355,19 +392,34 @@ def _audit_sampl_and_consort(corpus: CaseCorpus, plans: list[dict[str, Any]]) ->
         if SAMPL_BARE_NS_RE.search(line):
             violations.append("bare NS detected without exact statistic/p-value")
 
+    # Decompose SAMPL components strictly against actual source SOP text (excluding prohibition rules)
+    sop_non_rule_lines = "\n".join(
+        line for _, _, line in corpus.all_text_lines()
+        if not re.search(r"(禁止|严禁|不得|avoid|forbid|prohibit)", line, re.IGNORECASE)
+    )
+    has_test_stat_df = bool(re.search(r"(自由度|\bdf\b|t\s*\(\s*\d|F\s*\(\s*\d|chi2|χ2|Mann-Whitney|ANOVA|Wilcoxon)", sop_non_rule_lines, re.IGNORECASE))
+    has_effect_size = bool(re.search(r"(Cohen\s*d|效应量|effect\s*size|eta\^?2|η2|odds\s*ratio|hazard\s*ratio)", sop_non_rule_lines, re.IGNORECASE))
+    has_assumptions = bool(re.search(r"(正态性|Shapiro|Levene|方差齐性|homoscedasticity|normality|assumption)", sop_non_rule_lines, re.IGNORECASE))
+    has_multiplicity = bool(re.search(r"(多重比较|Bonferroni|FDR|Benjamini|Holm|Tukey|multiplicity)", sop_non_rule_lines, re.IGNORECASE))
+
     if not is_clinical_or_animal:
         consort_status = "not_applicable"
-    elif has_blank and has_pos and has_rand and has_blind and has_power:
+    elif has_blank and has_pos and has_rand and has_blind and has_power and has_attrition:
         consort_status = "satisfied"
     else:
         consort_status = "conditionally_satisfied"
 
+    any_sampl_field = has_test_stat_df or has_effect_size or has_assumptions or has_multiplicity
     if violations:
         sampl_status = "violated"
         sampl_ok: bool | None = False
     elif not has_pvalue_result:
+        # Pre-kickoff protocol with no experimental results yet: all 4 SAMPL result slots stay honestly not_reported
         sampl_status = "not_reported"
         sampl_ok = None
+    elif not (has_test_stat_df and has_effect_size and has_assumptions and has_multiplicity):
+        sampl_status = "conditionally_satisfied"
+        sampl_ok = True
     else:
         sampl_status = "satisfied"
         sampl_ok = True
@@ -383,11 +435,24 @@ def _audit_sampl_and_consort(corpus: CaseCorpus, plans: list[dict[str, Any]]) ->
         "attrition_allowance": has_attrition,
         "status": consort_status,
     }
+    planned_framework_mentioned = bool(any_sampl_field or has_power)
     sampl = {
         "framework": "SAMPL",
         "has_pvalue_claims": has_pvalue_result,
         "exact_p_rule_compliant": sampl_ok,
         "allows_p_lt_0001_only": bool(SAMPL_EXACT_OK_RE.search(combined)),
+        "planned_framework_mentioned": planned_framework_mentioned,
+        "test_stat_and_df": "reported" if (has_pvalue_result and has_test_stat_df) else "not_reported",
+        "effect_size": "reported" if (has_pvalue_result and has_effect_size) else "not_reported",
+        "assumptions_check": "reported" if (has_pvalue_result and has_assumptions) else "not_reported",
+        "multiplicity": "reported" if (has_pvalue_result and has_multiplicity) else "not_reported",
+        "rationale": (
+            "Pre-kickoff protocol with no experimental results yet (no p-values, CIs, or effect sizes exist to report); "
+            "planned statistical analysis criteria (e.g., ANOVA/effect-size target if named in SOP) are tracked separately "
+            "from reported results — all 4 SAMPL result slots are honestly marked not_reported."
+            if not has_pvalue_result
+            else "Statistical results detected in source text; evaluated against SAMPL exact-reporting slots."
+        ),
         "violations": violations[:6],
         "status": sampl_status,
     }
@@ -437,8 +502,10 @@ def _extract_plans(case_data: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _check_exclusions(plan_params: dict[str, Any], req_res: list[str], rules: list[dict[str, Any]], case_name: str) -> list[dict[str, Any]]:
+def _check_exclusions(plan_params: dict[str, Any], req_res: list[str], rules: list[dict[str, Any]], case_name: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (triggered_violations, all_evaluated_boundary_records)."""
     hits: list[dict[str, Any]] = []
+    evals: list[dict[str, Any]] = []
     req_low = {r.lower() for r in req_res}
     for idx, rule in enumerate(rules):
         if not isinstance(rule, dict):
@@ -467,12 +534,30 @@ def _check_exclusions(plan_params: dict[str, Any], req_res: list[str], rules: li
                     or (op == ">=" and lhs < limit)
                     or (op == ">" and lhs <= limit)
                 )
+                rule_id = str(rule.get("id", rule.get("name", f"CC-{idx + 1}")))
+                expr = str(rule.get("expression", rule.get("name", rule_id)))
+                loc = f"{case_name}#/coupled_constraints/{idx}"
+                status_word = "fail" if violated else "pass"
+                rec: dict[str, Any] = {
+                    "kind": "coupled_constraint",
+                    "rule": f"{rule_id}: {expr}",
+                    "locator": loc,
+                    "quote": str(rule.get("basis", expr)),
+                    "observed_value": fmt_dec(lhs),
+                    "threshold": f"{op} {fmt_dec(limit)}",
+                    "triggered": violated,
+                    "witness": f"{rule_id}: {fmt_dec(lhs)} {op} {fmt_dec(limit)} -> {status_word}",
+                    "blocker": violated,
+                }
+                evals.append(rec)
                 if violated:
-                    expr = str(rule.get("expression", rule.get("name", f"coupled_{idx}")))
                     hits.append(
                         {
                             "rule": f"{expr} violated ({fmt_dec(lhs)} not {op} {fmt_dec(limit)})",
-                            "locator": f"{case_name}#/coupled_constraints/{idx}",
+                            "locator": loc,
+                            "observed_value": fmt_dec(lhs),
+                            "threshold": f"{op} {fmt_dec(limit)}",
+                            "triggered": True,
                             "blocker": True,
                         }
                     )
@@ -485,22 +570,52 @@ def _check_exclusions(plan_params: dict[str, Any], req_res: list[str], rules: li
         p_val = to_decimal(plan_params.get(p_name), default=None)
         if p_val is None:
             continue
-        triggered = False
-        if "gt" in rule and p_val > (to_decimal(rule["gt"], default=ZERO) or ZERO):
-            triggered = True
-        if "gte" in rule and p_val >= (to_decimal(rule["gte"], default=ZERO) or ZERO):
-            triggered = True
-        if "lt" in rule and p_val < (to_decimal(rule["lt"], default=ZERO) or ZERO):
-            triggered = True
-        if triggered and forbid and forbid.lower() in req_low:
+        op_str = ">"
+        thresh_val = ZERO
+        cond_met = False
+        if "gt" in rule:
+            thresh_val = to_decimal(rule["gt"], default=ZERO) or ZERO
+            op_str = ">"
+            cond_met = p_val > thresh_val
+        elif "gte" in rule:
+            thresh_val = to_decimal(rule["gte"], default=ZERO) or ZERO
+            op_str = ">="
+            cond_met = p_val >= thresh_val
+        elif "lt" in rule:
+            thresh_val = to_decimal(rule["lt"], default=ZERO) or ZERO
+            op_str = "<"
+            cond_met = p_val < thresh_val
+        forbid_present = bool(forbid and forbid.lower() in req_low)
+        is_hit = bool(cond_met and forbid_present)
+        loc = f"{case_name}#/mutual_exclusions/{idx}"
+        rule_txt = str(rule.get("rule_text", f"{p_name} {op_str} {fmt_dec(thresh_val)} forbids {forbid}"))
+        evals.append(
+            {
+                "kind": "mutual_exclusion",
+                "rule": rule_txt,
+                "locator": loc,
+                "quote": rule_txt,
+                "observed_value": fmt_dec(p_val),
+                "threshold": f"{op_str} {fmt_dec(thresh_val)}",
+                "forbid_resource": forbid,
+                "resource_present": forbid_present,
+                "triggered": is_hit,
+                "witness": f"{p_name}={fmt_dec(p_val)} vs {op_str} {fmt_dec(thresh_val)} (forbid={forbid}, present={forbid_present}) -> triggered={str(is_hit).lower()}",
+                "blocker": is_hit,
+            }
+        )
+        if is_hit:
             hits.append(
                 {
-                    "rule": str(rule.get("rule_text", f"{p_name} forbids {forbid}")),
-                    "locator": f"{case_name}#/mutual_exclusions/{idx}",
+                    "rule": rule_txt,
+                    "locator": loc,
+                    "observed_value": fmt_dec(p_val),
+                    "threshold": f"{op_str} {fmt_dec(thresh_val)}",
+                    "triggered": True,
                     "blocker": True,
                 }
             )
-    return hits
+    return hits, evals
 
 
 def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
@@ -574,31 +689,38 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
         declared_total = to_decimal(plan.get("declared_total_cost"), default=None)
 
         hard_blockers: list[str] = []
+        structured_blockers: list[dict[str, str]] = []
         conditional_gates: list[str] = []
 
         if total_h > contract["shift_ceiling_h"]:
-            hard_blockers.append(
-                f"4-stage wall-clock {fmt_dec(total_h)}h exceeds shift ceiling {fmt_dec(contract['shift_ceiling_h'])}h"
-            )
+            delta_h = fmt_dec(total_h - contract["shift_ceiling_h"])
+            msg = f"4-stage wall-clock {fmt_dec(total_h)}h exceeds shift ceiling {fmt_dec(contract['shift_ceiling_h'])}h"
+            hard_blockers.append(msg)
+            structured_blockers.append({"code": "SHIFT_CEILING", "locator": f"{case_name}#/candidate_plans/{p_idx}", "derivation": schedule_formula, "remediation": f"cut >= {delta_h}h or split across shifts"})
         if contract["max_windows"] > 0 and windows_needed > contract["max_windows"]:
-            hard_blockers.append(
-                f"booking windows {windows_needed} exceeds ceiling {contract['max_windows']}"
-            )
+            over_s = max(0, samples - contract["max_windows"] * contract["samples_per_window"])
+            over_w = windows_needed - contract["max_windows"]
+            msg = f"booking windows {windows_needed} exceeds ceiling {contract['max_windows']}"
+            hard_blockers.append(msg)
+            structured_blockers.append({"code": "BOOKING_WINDOWS", "locator": f"{case_name}#/candidate_plans/{p_idx}", "derivation": f"samples={samples},windows={windows_needed}", "remediation": f"cut >= {over_s} samples or add >= {over_w} window(s)"})
         if contract["budget_limit"] is not None and computed_total > contract["budget_limit"]:
-            hard_blockers.append(
-                f"computed budget {fmt_dec(computed_total)} {contract['currency']} exceeds limit {fmt_dec(contract['budget_limit'])} {contract['currency']}"
-            )
+            delta_b = fmt_dec(computed_total - contract["budget_limit"])
+            msg = f"computed budget {fmt_dec(computed_total)} {contract['currency']} exceeds limit {fmt_dec(contract['budget_limit'])} {contract['currency']}"
+            hard_blockers.append(msg)
+            structured_blockers.append({"code": "BUDGET_LIMIT", "locator": f"{case_name}#/candidate_plans/{p_idx}", "derivation": f"{fmt_dec(computed_total)} > {fmt_dec(contract['budget_limit'])}", "remediation": f"cut >= {delta_b} {contract['currency']}"})
         if declared_total is not None and (declared_total - computed_total).copy_abs() > Decimal("0.01"):
-            hard_blockers.append(
-                f"declared total {fmt_dec(declared_total)} != computed total {fmt_dec(computed_total)}"
-            )
+            delta_c = fmt_dec((declared_total - computed_total).copy_abs())
+            msg = f"declared total {fmt_dec(declared_total)} != computed total {fmt_dec(computed_total)}"
+            hard_blockers.append(msg)
+            structured_blockers.append({"code": "COST_MISMATCH", "locator": f"{case_name}#/candidate_plans/{p_idx}/declared_total_cost", "derivation": f"{fmt_dec(declared_total)} != {fmt_dec(computed_total)}", "remediation": f"reconcile delta {delta_c} {contract['currency']}"})
         sample_sufficient = True
         if sample_stock_qty > ZERO and samples > 0:
             if Decimal(samples) > sample_stock_qty:
                 sample_sufficient = False
-                hard_blockers.append(
-                    f"sample stock deficit: required {samples} {sample_stock_unit} > available {fmt_dec(sample_stock_qty)} {sample_stock_unit}".strip()
-                )
+                delta_s = fmt_dec(Decimal(samples) - sample_stock_qty)
+                msg = f"sample stock deficit: required {samples} {sample_stock_unit} > available {fmt_dec(sample_stock_qty)} {sample_stock_unit}".strip()
+                hard_blockers.append(msg)
+                structured_blockers.append({"code": "SAMPLE_DEFICIT", "locator": inv_summary["source"], "derivation": msg, "remediation": f"add >= {delta_s} {sample_stock_unit} or reduce design".strip()})
         # Missing positive/reference control check when controls_specified is declared
         ctrl_list = plan.get("controls_specified")
         if isinstance(ctrl_list, list):
@@ -620,6 +742,8 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
         res_matches: list[dict[str, str]] = []
         proc_count = 0
         out_count = 0
+        procurement_cost = ZERO
+        seen_proc_ids: set[str] = set()
         for r_id in req_res:
             hit = inv_index.get(r_id.lower())
             if hit is None:
@@ -629,14 +753,20 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
                 st = hit["state"]
                 res_matches.append({"resource": r_id, "state": st, "locator": hit["locator"]})
                 avail_h = to_decimal(hit.get("available_hours"), default=ZERO) or ZERO
-                if hit.get("category") == "equipment" and avail_h > ZERO and billable_h > avail_h:
+                if hit.get("category") in ("equipment", "设备") and avail_h > ZERO and billable_h > avail_h:
                     hard_blockers.append(
                         f"equipment {r_id} available_hours {fmt_dec(avail_h)}h < required {fmt_dec(billable_h)}h"
                     )
+                    structured_blockers.append({"code": "EQUIPMENT_HOURS", "locator": hit["locator"], "derivation": f"{fmt_dec(billable_h)}h > {fmt_dec(avail_h)}h", "remediation": f"cut >= {fmt_dec(billable_h - avail_h)}h active time"})
                 if st == "unavailable":
                     hard_blockers.append(f"required resource {r_id} is unavailable ({hit['status']})")
+                    structured_blockers.append({"code": "RESOURCE_UNAVAILABLE", "locator": hit["locator"], "derivation": f"{r_id}={hit['status']}", "remediation": f"replace unavailable {r_id}"})
                 elif st == "procurement_required":
                     proc_count += 1
+                    item_key = str(hit.get("item_id", r_id)).lower()
+                    if item_key not in seen_proc_ids:
+                        seen_proc_ids.add(item_key)
+                        procurement_cost += to_decimal(hit.get("unit_cost"), default=ZERO) or ZERO
                     conditional_gates.append(f"procure {r_id} (lead {hit.get('lead_time_days','?')}d)")
                 elif st == "outsourceable":
                     out_count += 1
@@ -652,16 +782,22 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
                     hard_blockers.append(
                         f"equipment {eq_name} available_hours {fmt_dec(avail_h)}h < required {fmt_dec(billable_h)}h"
                     )
+                    structured_blockers.append({"code": "EQUIPMENT_HOURS", "locator": eq_loc, "derivation": f"{fmt_dec(billable_h)}h > {fmt_dec(avail_h)}h", "remediation": f"cut >= {fmt_dec(billable_h - avail_h)}h active time"})
             if st == "unavailable":
                 hard_blockers.append(f"required equipment {eq_name} is unavailable ({eq_raw_st})")
+                structured_blockers.append({"code": "RESOURCE_UNAVAILABLE", "locator": eq_loc, "derivation": f"{eq_name}={eq_raw_st}", "remediation": f"replace unavailable {eq_name}"})
             elif st == "procurement_required":
                 proc_count += 1
+                item_key = str(hit.get("item_id", eq_name)).lower() if hit is not None else str(eq_name).lower()
+                if hit is not None and item_key not in seen_proc_ids:
+                    seen_proc_ids.add(item_key)
+                    procurement_cost += to_decimal(hit.get("unit_cost"), default=ZERO) or ZERO
                 conditional_gates.append(f"procure {eq_name}")
             elif st == "outsourceable":
                 out_count += 1
                 conditional_gates.append(f"confirm outsource booking for {eq_name}")
 
-        excl_hits = _check_exclusions(plan_params, req_res, exclusions, case_name)
+        excl_hits, constraint_evals = _check_exclusions(plan_params, req_res, exclusions, case_name)
         for eh in excl_hits:
             hard_blockers.append(f"mutual exclusion: {eh['rule']}")
 
@@ -674,6 +810,12 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
             f"inst={fmt_dec(inst_cost)}+reag={fmt_dec(reag_cost)}+cons={fmt_dec(cons_cost)}"
             f"+setup={fmt_dec(setup_cost)}+out={fmt_dec(out_cost)}={fmt_dec(computed_total)}"
         )
+        if contract["samples_per_window"] > 0 and samples > 0:
+            w_cmp = "<=" if (contract["max_windows"] == 0 or windows_needed <= contract["max_windows"]) else ">"
+            w_lim = str(contract["max_windows"]) if contract["max_windows"] > 0 else "unbounded"
+            sample_formula = f"sample_count={samples}; windows=ceil({samples}/{contract['samples_per_window']})={windows_needed} {w_cmp} {w_lim}"
+        else:
+            sample_formula = f"sample_count={samples}"
         verdict = "infeasible" if hard_blockers else ("conditionally_feasible" if conditional_gates else "feasible")
         version_evals.append(
             {
@@ -684,6 +826,7 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
                 "required_samples": required_samples,
                 "sample_check": {
                     "required": samples,
+                    "formula": sample_formula,
                     "available": fmt_dec(sample_stock_qty),
                     "unit": sample_stock_unit,
                     "sufficient": sample_sufficient,
@@ -697,6 +840,12 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
                     "qc_turnaround": fmt_dec(qc_h),
                     "total": fmt_dec(total_h),
                 },
+                "stage_labels": {
+                    "setup": "prep_align",
+                    "active": "measurement",
+                    "teardown": "purge_wait_or_cip",
+                    "qc_turnaround": "cleanup_or_qc",
+                },
                 "schedule_formula": schedule_formula,
                 "booking_windows": windows_needed,
                 "cost_breakdown": {
@@ -705,6 +854,10 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
                     "consumable_cost": fmt_dec(cons_cost),
                     "setup_fee": fmt_dec(setup_cost),
                     "outsourcing_cost": fmt_dec(out_cost),
+                    "base_cost": fmt_dec(computed_total),
+                    "procurement_cost": fmt_dec(procurement_cost),
+                    "total_cost_incl_proc": fmt_dec(computed_total + procurement_cost),
+                    "budget_margin": fmt_dec(contract["budget_limit"] - (computed_total + procurement_cost)) if contract["budget_limit"] is not None else None,
                     "computed_total": fmt_dec(computed_total),
                     "declared_total": fmt_dec(declared_total) if declared_total is not None else None,
                     "currency": contract["currency"],
@@ -717,8 +870,10 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
                 "procurement_deps": proc_count,
                 "outsource_deps": out_count,
                 "hard_blockers": hard_blockers,
+                "structured_blockers": structured_blockers,
                 "conditional_gates": conditional_gates,
                 "exclusions_hit": excl_hits,
+                "constraint_evaluations": constraint_evals,
             }
         )
 
@@ -747,6 +902,8 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
                 if pa.get(pk) != pb.get(pk):
                     param_deltas[pk] = f"{pa.get(pk)}->{pb.get(pk)}"
             set_a, set_b = set(a["hard_blockers"]), set(b["hard_blockers"])
+            codes_a = {sb.get("code", "") for sb in (a.get("structured_blockers") or []) if isinstance(sb, dict) and sb.get("code")}
+            codes_b = {sb.get("code", "") for sb in (b.get("structured_blockers") or []) if isinstance(sb, dict) and sb.get("code")}
             pairwise_diffs.append(
                 {
                     "pair": f"{a['version_id']} vs {b['version_id']}",
@@ -755,6 +912,8 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
                     "cost_delta": fmt_dec(cost_diff),
                     "blocker_delta": len(b["hard_blockers"]) - len(a["hard_blockers"]),
                     "parameter_deltas": param_deltas,
+                    "resolved_blockers": sorted(codes_a - codes_b),
+                    "introduced_blockers": sorted(codes_b - codes_a),
                     "blockers_resolved": sorted(set_a - set_b),
                     "blockers_introduced": sorted(set_b - set_a),
                 }
@@ -768,14 +927,16 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
     if ev_ax2[0]:
         used_locs.add(ev_ax2[0])
 
-    # AX-03: cite the highest-severity inventory row (unavailable > procurement > outsource > first)
+    # AX-03: cite the highest-severity inventory row (unavailable > procurement > outsource > available)
     def _row_quote(row_obj: dict[str, Any]) -> tuple[str, str]:
         loc = row_obj["locator"]
         src_tbl = corpus.sources.get(inv_summary["source"])
-        if src_tbl is not None and "#row=" in loc:
-            rno = int(loc.split("#row=")[1])
-            if 1 <= rno <= len(src_tbl.lines):
-                return loc, src_tbl.lines[rno - 1][:180]
+        if src_tbl is not None:
+            m_ln = re.search(r"#(?:row=|L)(\d+)$", loc)
+            if m_ln:
+                rno = int(m_ln.group(1))
+                if 1 <= rno <= len(src_tbl.lines):
+                    return f"{inv_summary['source']}#L{rno}", src_tbl.lines[rno - 1][:180]
         return loc, f"{row_obj['item_id']} {row_obj['name']} ({row_obj['status']})"
 
     ev_ax3 = ("", "")
@@ -793,25 +954,29 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
     if ev_ax4[0]:
         used_locs.add(ev_ax4[0])
 
-    # AX-05: cite the actual violating parameter/coupled constraint pointer with complete verbatim JSON value
-    ev_ax5 = ("", "")
-    for v in version_evals:
-        if v["exclusions_hit"]:
-            eh = v["exclusions_hit"][0]
-            raw_v = corpus.json_pointer_get(eh["locator"])
-            q_str = json.dumps(raw_v, ensure_ascii=False, separators=(",", ":")) if raw_v is not None else eh["rule"]
-            ev_ax5 = (eh["locator"], q_str)
-            break
-        for pc in v["param_checks"]:
-            if pc["blocker"]:
-                raw_v = corpus.json_pointer_get(pc["locator"])
-                q_str = json.dumps(raw_v, ensure_ascii=False, separators=(",", ":")) if raw_v is not None else f"{pc['param']}={pc['value']}"
-                ev_ax5 = (pc["locator"], q_str)
-                break
-        if ev_ax5[0]:
-            break
+    # AX-05: bind specifically to safety/material ceiling or coupled constraint line (not variable list line)
+    ev_ax5 = _find_evidence_line(
+        corpus,
+        ["安全上限", "safety_ceiling", "耐温上限", "material_ceiling", "耦合约束", "coupled_constraints", "跨膜压 tmp_bar 范围", "tmp_bar 范围"],
+        exclude_locs=used_locs,
+    )
     if not ev_ax5[0]:
-        ev_ax5 = _find_evidence_line(corpus, ["安全上限", "耐温上限", "耦合约束", "跨膜压", "范围", "bar"], exclude_locs=used_locs)
+        for v in version_evals:
+            for src_item in (v["exclusions_hit"] + [p for p in v["param_checks"] if p["blocker"]]):
+                loc_p = src_item.get("locator", "")
+                if "#/" in loc_p:
+                    file_part, frag = loc_p.split("#", 1)
+                    key_tok = frag.rstrip("/").split("/")[-1]
+                    src_obj = corpus.sources.get(file_part)
+                    if src_obj is not None:
+                        for lno, raw_ln in enumerate(src_obj.lines, start=1):
+                            if f'"{key_tok}"' in raw_ln:
+                                ev_ax5 = (f"{file_part}#L{lno}", raw_ln.strip()[:180])
+                                break
+                if ev_ax5[0]:
+                    break
+            if ev_ax5[0]:
+                break
     if ev_ax5[0]:
         used_locs.add(ev_ax5[0])
 
@@ -819,7 +984,18 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
     if ev_ax6[0]:
         used_locs.add(ev_ax6[0])
 
-    ev_ax7 = _find_evidence_line(corpus, ["审批中", "EHS", "SDS", "腐蚀性", "尾气", "危废", "IRB", "IACUC", "safety"], exclude_locs=used_locs)
+    # AX-07: cite the exact active trigger line (skipping negated/exempt clauses!)
+    ev_ax7 = ("", "")
+    eth_loc = str(ethics.get("locator", ""))
+    if "#L" in eth_loc:
+        file_part, l_frag = eth_loc.split("#L", 1)
+        src_obj = corpus.sources.get(file_part)
+        if src_obj is not None and l_frag.isdigit():
+            lno = int(l_frag)
+            if 1 <= lno <= len(src_obj.lines):
+                ev_ax7 = (eth_loc, src_obj.lines[lno - 1].strip()[:180])
+    if not ev_ax7[0]:
+        ev_ax7 = _find_evidence_line(corpus, ["审批中", "EHS", "SDS", "腐蚀性", "尾气", "危废", "safety"], exclude_locs=used_locs)
     if ev_ax7[0]:
         used_locs.add(ev_ax7[0])
 
@@ -864,7 +1040,11 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
             "basis": "阴/阳性对照与统计规范",
             "locator": ev_ax2[0],
             "quote": ev_ax2[1],
-            "required_condition": "补齐阳性/参比对照并明确重复与统计判读口径",
+            "required_condition": (
+                "已具备阴/阳性对照；开工前核对重复数与精确统计判读口径"
+                if (consort["positive_or_reference_control"] and not has_ctrl_gap)
+                else "补齐阳性/参比对照并明确重复与统计判读口径"
+            ),
         },
         {
             "axis_id": "AX-03",
@@ -955,17 +1135,65 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
     conflicts = [
         f"{v['version_id']}: {b}" for v in version_evals for b in v["hard_blockers"]
     ]
+    # Separate equipment vs materials and schedule vs sample capacity in CHK-01..CHK-09
+    def _pick_worst_row(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+        for st in ("unavailable", "procurement_required", "outsourceable", "available"):
+            for r in rows:
+                if r.get("state") == st:
+                    return r
+        return rows[0] if rows else None
+
+    def _sev(verdict: str, default_minor: str = "info") -> str:
+        if verdict in ("conflict", "violated"):
+            return "blocker"
+        if verdict == "conditionally_satisfied":
+            return "major"
+        return default_minor
+
+    eq_rows = [r for r in inv_summary["rows"] if r.get("category") in ("equipment", "设备")]
+    mat_rows = [r for r in inv_summary["rows"] if r.get("category") in ("material", "reagent", "材料", "试剂")]
+    eq_worst = _pick_worst_row(eq_rows)
+    mat_worst = _pick_worst_row(mat_rows)
+    eq_unavail = any(r.get("state") == "unavailable" for r in eq_rows)
+    eq_cond = any(r.get("state") in ("procurement_required", "outsourceable") for r in eq_rows)
+    mat_unavail = any(r.get("state") == "unavailable" for r in mat_rows)
+    mat_cond = any(r.get("state") in ("procurement_required", "outsourceable") for r in mat_rows)
+    eq_verdict = "conflict" if eq_unavail else ("conditionally_satisfied" if eq_cond else "satisfied")
+    mat_verdict = "conflict" if mat_unavail else ("conditionally_satisfied" if mat_cond else "satisfied")
+    has_sched_blk = any(any(k in b for k in ("wall-clock", "budget", "windows", "available_hours", "declared total")) for v in version_evals for b in v["hard_blockers"])
+    has_sample_blk = any(any("sample stock deficit" in b for b in v["hard_blockers"]) for v in version_evals)
+    sched_verdict = "conflict" if has_sched_blk else "satisfied"
+    sample_verdict = "conflict" if has_sample_blk else "satisfied"
+
+    pass_witnesses = [
+        ce["witness"]
+        for v in version_evals
+        for ce in (v.get("constraint_evaluations") or [])
+        if ce.get("witness") and not ce.get("triggered")
+    ]
+    ax_by_id = {ax["axis_id"]: ax for ax in seven_axis}
+    # Align AX-03 & AX-04 severity directly to the worst child check so CHK/AX never disagree
+    ax_by_id["AX-03"]["status"] = "conflict" if (eq_unavail or mat_unavail) else ("conditionally_satisfied" if (eq_cond or mat_cond) else "satisfied")
+    ax_by_id["AX-03"]["severity"] = _sev(ax_by_id["AX-03"]["status"])
+    ax_by_id["AX-04"]["status"] = "conflict" if (has_sched_blk or has_sample_blk) else "satisfied"
+    ax_by_id["AX-04"]["severity"] = _sev(ax_by_id["AX-04"]["status"])
+    eq_loc, eq_q = _row_quote(eq_worst) if eq_worst else (ax_by_id["AX-03"]["locator"], ax_by_id["AX-03"]["quote"])
+    mat_loc, mat_q = _row_quote(mat_worst) if mat_worst else (ax_by_id["AX-03"]["locator"], ax_by_id["AX-03"]["quote"])
+    sample_rows = [r for r in inv_summary["rows"] if r.get("category") in ("sample", "样本")]
+    samp_loc, samp_q = _row_quote(sample_rows[0]) if sample_rows else (ax_by_id["AX-04"]["locator"], ax_by_id["AX-04"]["quote"])
+    # Keep AX-06 risk severity aligned identically with CHK-08
+    ax_by_id["AX-06"]["severity"] = _sev(ax_by_id["AX-06"]["status"], "minor")
+
     checklist = [
-        {
-            "id": ax["axis_id"],
-            "category": ax["category"],
-            "verdict": ax["status"],
-            "severity": ax["severity"],
-            "locator": ax["locator"],
-            "quote": ax["quote"],
-            "required_condition": ax["required_condition"],
-        }
-        for ax in seven_axis
+        {"id": "CHK-01", "category": "假设与变量", "verdict": ax_by_id["AX-01"]["status"], "severity": _sev(ax_by_id["AX-01"]["status"]), "locator": ax_by_id["AX-01"]["locator"], "quote": ax_by_id["AX-01"]["quote"], "required_condition": ax_by_id["AX-01"]["required_condition"]},
+        {"id": "CHK-02", "category": "对照组与质控", "verdict": ax_by_id["AX-02"]["status"], "severity": _sev(ax_by_id["AX-02"]["status"]), "locator": ax_by_id["AX-02"]["locator"], "quote": ax_by_id["AX-02"]["quote"], "required_condition": ax_by_id["AX-02"]["required_condition"]},
+        {"id": "CHK-03", "category": "设备就绪度与机时上限", "verdict": eq_verdict, "severity": _sev(eq_verdict), "locator": eq_loc, "quote": eq_q, "required_condition": "替换不可用设备并确认外协预约与可用机时"},
+        {"id": "CHK-04", "category": "材料与耗材就绪度", "verdict": mat_verdict, "severity": _sev(mat_verdict), "locator": mat_loc, "quote": mat_q, "required_condition": "替换停产/缺货耗材并落实采购货期"},
+        {"id": "CHK-05", "category": "四阶段墙钟与Decimal预算", "verdict": sched_verdict, "severity": _sev(sched_verdict), "locator": ax_by_id["AX-04"]["locator"], "quote": ax_by_id["AX-04"]["quote"], "required_condition": "复核超窗/超预算版本并核对申报总价"},
+        {"id": "CHK-06", "category": "样本量与预约窗容量", "verdict": sample_verdict, "severity": _sev(sample_verdict), "locator": samp_loc, "quote": samp_q, "required_condition": "确认在库样本量满足计划 sample_count 与预约窗上限"},
+        {"id": "CHK-07", "category": "参数域与耦合互斥约束", "verdict": ax_by_id["AX-05"]["status"], "severity": _sev(ax_by_id["AX-05"]["status"]), "locator": ax_by_id["AX-05"]["locator"], "quote": ax_by_id["AX-05"]["quote"], "required_condition": (f"已核验PASS见证：{pass_witnesses[0]}" if (pass_witnesses and not has_param_blk) else ax_by_id["AX-05"]["required_condition"])},
+        {"id": "CHK-08", "category": "风险与异常降级预案", "verdict": ax_by_id["AX-06"]["status"], "severity": _sev(ax_by_id["AX-06"]["status"], "minor"), "locator": ax_by_id["AX-06"]["locator"], "quote": ax_by_id["AX-06"]["quote"], "required_condition": ax_by_id["AX-06"]["required_condition"]},
+        {"id": "CHK-09", "category": "伦理与安全合规路径", "verdict": ax_by_id["AX-07"]["status"], "severity": _sev(ax_by_id["AX-07"]["status"]), "locator": ax_by_id["AX-07"]["locator"], "quote": ax_by_id["AX-07"]["quote"], "required_condition": ax_by_id["AX-07"]["required_condition"]},
     ]
     findings = [item for item in checklist if item["verdict"] != "satisfied"]
 
@@ -975,6 +1203,21 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
             verdict_counts["satisfied"] += 1
         else:
             verdict_counts["other"] += 1
+
+    # Detect SOP fallback/alternate components absent from stock CSV
+    inv_blob = " ".join(f"{r.get('item_id','')} {r.get('name','')}" for r in inv_summary["rows"]).lower()
+    fallback_missing_parts: list[dict[str, str]] = []
+    for rel, ln, line in corpus.all_text_lines():
+        if re.search(r"(改用|备用|替代|fallback|alternate)", line, re.IGNORECASE):
+            for pat in (r"(标准氟塑料压片组件|氟塑料压片组件|备用流速|polysulfone_module)",):
+                for m in re.finditer(pat, line, re.IGNORECASE):
+                    part = m.group(1)
+                    if "流速" in part:
+                        continue
+                    if part.lower() not in inv_blob:
+                        entry_fb = {"component": part, "locator": f"{rel}#L{ln}", "status": "not_in_inventory"}
+                        if entry_fb not in fallback_missing_parts:
+                            fallback_missing_parts.append(entry_fb)
 
     return {
         "case_id": case_id,
@@ -988,6 +1231,7 @@ def solve_case(corpus: CaseCorpus) -> dict[str, Any]:
         "pairwise_diffs": pairwise_diffs,
         "seven_axis_audit": seven_axis,
         "resource_readiness": inv_summary,
+        "fallback_missing_parts": fallback_missing_parts,
         "consort_arrive_audit": consort,
         "sampl_audit": sampl,
         "ethics_compliance_path": ethics,

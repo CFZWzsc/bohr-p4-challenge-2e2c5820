@@ -317,7 +317,7 @@ def load_corpus(input_path: Path, explicit_case: Path | None = None) -> CaseCorp
             if is_inv and rows:
                 corpus.inventory_source = rel
                 for idx, row in enumerate(rows, start=2):
-                    corpus.inventory_rows.append(_normalize_inventory_row(row, f"{rel}#row={idx}"))
+                    corpus.inventory_rows.append(_normalize_inventory_row(row, f"{rel}#L{idx}"))
         elif suffix in TEXT_SUFFIXES:
             raw = _read_text_utf8(p)
             corpus.sources[rel] = IndexedSource(rel_path=rel, kind="text", lines=raw.splitlines())

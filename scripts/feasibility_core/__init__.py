@@ -1,4 +1,4 @@
-"""Clean-room seven-axis experimental protocol feasibility engine."""
+"""Clean-room Paradigm-1 split-turn seven-axis experimental feasibility engine."""
 
-ENGINE_VERSION = "3.0.0"
+ENGINE_VERSION = "4.0.0"
 __all__ = ["ENGINE_VERSION"]

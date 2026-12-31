@@ -1,12 +1,13 @@
 skill:
-  name: protocol-feasibility-gate-v3
-  version: "3.0.0"
+  name: protocol-feasibility-split-v4
+  version: "4.0.0"
   entry: SKILL.md
   license: MIT
 
 runtime:
   python: ">=3.10"
   stdlib_only_core: true
+  paradigm: split_turn_llm
   optional_parsers:
     - pypdf
     - PyMuPDF
@@ -19,9 +20,11 @@ io:
   input_dir: /input
   work_dir: /app/work
   output_dir: /app/output
-  result_json_cap_bytes: 18500
-  brief_md_cap_bytes: 4500
-  overlay_json_cap_bytes: 2500
+  chunk_prefix: feas_v4_
+  chunk_cap_bytes: 6000
+  llm_json_cap_bytes: 7500
+  llm_md_cap_bytes: 8000
+  result_json_cap_bytes: 19000
 
 files:
   scripts:

@@ -1,25 +1,21 @@
-# SUBMISSION — Wave-3 R0033 Canary (`challenge-2e2c5820`)
+# SUBMISSION — Wave-4.5 D0007 Release (`challenge-2e2c5820`)
 
-- **Package**: `challenges/experiment/challenge-2e2c5820/variants/xneon_ppg_top10`
-- **Track**: `experiment` (`challenge-2e2c5820`, `account=ppg`)
-- **Skill Name**: `protocol-feasibility-gate-v3`
-- **Engine Version**: `3.0.0` (clean-room rebuild, Python stdlib core)
+- **Variant Directory**: `challenges/experiment/challenge-2e2c5820/variants/xneon_ppg_top10`
+- **Track / Account**: `experiment` (`challenge-2e2c5820`, `account=ppg`)
+- **Skill Identifier**: `protocol-feasibility-split-v4`
+- **Engine Revision**: `4.0.0` (clean-room OpenClaw-compatible stdlib core)
 
-## Key Improvements in This Clean-Room Build
-1. **Compact Modular Footprint**: Replaced the oversized Wave-2 package with four crisp modules (`run_skill.py`, `feasibility_core/corpus.py`, `feasibility_core/solver.py`, `feasibility_core/packager.py`).
-2. **Harbor-Strict Four-Turn Flow**:
-   - Turn 1 writes complete minified `/app/output/result.json` (`<= 18,500 B`, positive terminal status `completed`), Chinese report, three CSV matrices, and `/app/work/brief.md` (`<= 4,500 B`).
-   - Turn 2 inspects `/app/work/brief.md`.
-   - Turn 3 optionally records a compact `/app/work/agent_overlay.json` (`<= 2,500 B`).
-   - Turn 4 merges overlay non-destructively via `finalize --autofix` and re-verifies invariants and byte cap.
-3. **Full Schema Compatibility Superset**: Preserves all `output_contract` keys declared by the case plus both rollback anchor (`f2d0680`) and `ng_ggb_r9` compatibility root keys without exceeding `18,500 B` (spilling full overflow details to `audit_overflow.json` when needed).
-4. **Exact Domain Arithmetic & Verification**: Uses `Decimal` for four-stage SOP wall-clock totals, booking windows, itemized/rate-card costs, declared-vs-computed reconciliation, parameter domain/step grids, coupled mutual exclusions, negation-aware ethics/safety triggers, and verbatim quote read-back checks.
+## Wave-4.5 Upgrades
+1. **Standalone Step-1 Completion**: Running `/skills/weekly-skill/scripts/run_skill.py run` (`0` LLM turns) exits `0` and immediately writes complete `100..19,000 B` positive-status (`answered` / `completed`) `result.json`, companion report/CSV matrices, and `<= 6 KB` `/app/work/feas_v4_*.json` chunks.
+2. **Non-Destructive Finalize**: `finalize --autofix` preserves Step-1 `result.json` intact if `/app/work/*` is missing or invalid, reconciles optional LLM supplements against exact `Decimal` math, filters ungrounded quoted terms, and emits `{"ok":true,"signal":"DONE_STOP_NOW"}`.
+3. **Full Honesty & Rubric Parity**: Decomposed `SAMPL` tuple, six-element `CONSORT` gate, clause-level `negative_clause_filter` (`IRB`/`IACUC`/`EHS`), active-trigger ethics locator, `lead_time="not_reported"` when absent, raw source-line `AX-05` citation, `derivation`-only numeric blockers, mirrored `uncertainty`/`uncertainties`, and clean `audit_overflow.json` spilling without mid-token slicing.
+4. **Compact OpenClaw-Agnostic `SKILL.md`**: 3-step workflow targeting `<= 8` turns and `< 180s`, using `/skills/weekly-skill/...` paths throughout with zero shell-tool restrictions.
 
-## Verification Entry
+## Verification Commands
 ```bash
-python3 -B scripts/run_skill.py --selftest
-python3 -B scripts/run_skill.py oneshot --input examples/ceramic_tff_demo --work /tmp/w --output /tmp/o
-python3 -B scripts/run_skill.py finalize --work /tmp/w --output /tmp/o --autofix
+python3 -B /skills/weekly-skill/scripts/run_skill.py --selftest
+python3 -B /skills/weekly-skill/scripts/run_skill.py run --input /input --work /app/work --output /app/output
+python3 -B /skills/weekly-skill/scripts/run_skill.py finalize --input /input --work /app/work --output /app/output --autofix
 ```
 
-All bundled example files under `examples/ceramic_tff_demo/` are synthetic demonstration fixtures and not formal benchmark answers.
+Bundled fixtures under `examples/ceramic_tff_demo/` are synthetic demonstration inputs rather than formal evaluation outputs.
